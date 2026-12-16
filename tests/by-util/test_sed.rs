@@ -1431,6 +1431,207 @@ fn pattern_clear_with_z_is_non_posix() {
 check_output!(trans_newline, ["-e", r"1N;2y/\n/X/", LINES1]);
 
 ////////////////////////////////////////////////////////////
+// Rich diagnostics, drawn for a terminal and controlled by UUTILS_DIAG
+#[test]
+fn diagnostics_stay_out_of_the_way_of_scripts() {
+    // stderr is not a terminal here, so only the plain message is printed.
+    for value in [None, Some(""), Some("never")] {
+        let mut command = new_ucmd!();
+        if let Some(value) = value {
+            command.env("UUTILS_DIAG", value);
+        }
+        command
+            .args(&["--posix", "z"])
+            .fails()
+            .code_is(1)
+            .stderr_is("sed: -e expression #1, char 1: unknown command: `z'\n");
+    }
+}
+
+#[test]
+fn diagnostics_underline_the_offending_character() {
+    new_ucmd!()
+        .env("UUTILS_DIAG", "always")
+        .args(&["s/a/b/q"])
+        .fails()
+        .code_is(1)
+        .stderr_is(concat!(
+            "sed: -e expression #1, char 7: unknown option to `s'\n",
+            "   ╭─[ <script argument 1>:1:7 ]\n",
+            "   │\n",
+            " 1 │ s/a/b/q\n",
+            "   │       ─\n",
+            "───╯\n",
+        ));
+}
+
+#[test]
+fn diagnostics_point_at_the_last_character_at_end_of_line() {
+    // As in the message, GNU's column at end of line is the last character.
+    new_ucmd!()
+        .env("UUTILS_DIAG", "always")
+        .args(&["/adrift"])
+        .fails()
+        .code_is(1)
+        .stderr_is(concat!(
+            "sed: -e expression #1, char 7: unterminated address regex\n",
+            "   ╭─[ <script argument 1>:1:7 ]\n",
+            "   │\n",
+            " 1 │ /adrift\n",
+            "   │       ─\n",
+            "───╯\n",
+        ));
+}
+
+#[test]
+fn diagnostics_point_at_a_multibyte_last_character_at_end_of_line() {
+    // GNU's column names the last byte of `日`; the underline covers the whole character.
+    new_ucmd!()
+        .env("UUTILS_DIAG", "always")
+        .args(&["/日"])
+        .fails()
+        .code_is(1)
+        .stderr_is(concat!(
+            "sed: -e expression #1, char 4: unterminated address regex\n",
+            "   ╭─[ <script argument 1>:1:4 ]\n",
+            "   │\n",
+            " 1 │ /日\n",
+            "   │  ──\n",
+            "───╯\n",
+        ));
+}
+
+#[test]
+fn diagnostics_count_columns_in_bytes_like_the_message() {
+    // `é` is two bytes: the header must use byte column 8, not 7.
+    new_ucmd!()
+        .env("UUTILS_DIAG", "always")
+        .args(&["s/é/e/z"])
+        .fails()
+        .code_is(1)
+        .stderr_is(concat!(
+            "sed: -e expression #1, char 8: unknown option to `s'\n",
+            "   ╭─[ <script argument 1>:1:8 ]\n",
+            "   │\n",
+            " 1 │ s/é/e/z\n",
+            "   │       ─\n",
+            "───╯\n",
+        ));
+}
+
+#[test]
+fn diagnostics_reach_errors_raised_after_the_line_was_read() {
+    // A reference beyond the reused regex's groups is found when the command
+    // runs; the gutter shows line 2.
+    new_ucmd!()
+        .env("UUTILS_DIAG", "always")
+        .args(&["-e", "p\n/a/s//\\1/"])
+        .pipe_in("ab\n")
+        .fails()
+        .code_is(2)
+        .stderr_contains(concat!(
+            "   ╭─[ <script argument 1>:2:1 ]\n",
+            "   │\n",
+            " 2 │ /a/s//\\1/\n",
+            "   │ ─\n",
+            "───╯\n",
+        ));
+}
+
+#[test]
+fn diagnostics_line_up_under_wide_characters() {
+    // `日本` takes four columns: the underline must sit under `q`.
+    new_ucmd!()
+        .env("UUTILS_DIAG", "always")
+        .args(&["s/日本/x/q"])
+        .fails()
+        .code_is(1)
+        .stderr_is(concat!(
+            "sed: -e expression #1, char 12: unknown option to `s'\n",
+            "   ╭─[ <script argument 1>:1:12 ]\n",
+            "   │\n",
+            " 1 │ s/日本/x/q\n",
+            "   │          ─\n",
+            "───╯\n",
+        ));
+}
+
+#[test]
+fn diagnostics_underline_a_wide_character_across_its_columns() {
+    new_ucmd!()
+        .env("UUTILS_DIAG", "always")
+        .args(&["p日"])
+        .fails()
+        .code_is(1)
+        .stderr_is(concat!(
+            "sed: -e expression #1, char 2: extra characters after command\n",
+            "   ╭─[ <script argument 1>:1:2 ]\n",
+            "   │\n",
+            " 1 │ p日\n",
+            "   │  ──\n",
+            "───╯\n",
+        ));
+}
+
+#[test]
+fn diagnostics_keep_tabs_and_widen_the_gutter() {
+    // Line 10 starts with a tab, kept in the indent so the underline lines up.
+    new_ucmd!()
+        .env("UUTILS_DIAG", "always")
+        .args(&[format!("{}\tpz", "p\n".repeat(9))])
+        .fails()
+        .code_is(1)
+        .stderr_contains(concat!(
+            "    ╭─[ <script argument 1>:10:3 ]\n",
+            "    │\n",
+            " 10 │ \tpz\n",
+            "    │ \t ─\n",
+            "────╯\n",
+        ));
+}
+
+// The command-specific wording replaces the generic message only, even when the script's
+// file name holds that message and a newline.
+#[test]
+#[cfg(unix)]
+fn unterminated_wording_leaves_the_script_file_name_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("unterminated regular expression\nx.sed");
+    std::fs::write(&script, "y/a").unwrap();
+    for mode in ["never", "always"] {
+        new_ucmd!()
+            .env("UUTILS_DIAG", mode)
+            .arg("-f")
+            .arg(&script)
+            .fails()
+            .code_is(1)
+            .stderr_contains(format!(
+                "sed: {}:1:3: error: unterminated `y' command\n",
+                script.display()
+            ));
+    }
+}
+
+#[test]
+fn diagnostics_skip_scripts_that_are_not_utf8() {
+    // A line that is not valid UTF-8 cannot be quoted: only the message.
+    let mut script = NamedTempFile::new().expect("create temporary sed script");
+    script
+        .write_all(b"s/\xff/x/q\n")
+        .expect("write temporary sed script");
+    let script_path = script.path().to_str().expect("temporary path is UTF-8");
+
+    new_ucmd!()
+        .env("UUTILS_DIAG", "always")
+        .args(&["-f", script_path])
+        .fails()
+        .code_is(1)
+        .stderr_is(format!(
+            "sed: {script_path}:1:7: error: unknown option to `s'\n"
+        ));
+}
+
+////////////////////////////////////////////////////////////
 // Pattern space manipulation: D, d, H, h, N, n, P, p, q, x
 check_output!(pattern_print_to_newline, ["-n", r"1{;N;P;P;p;}", LINES1]);
 check_output!(pattern_next_print, ["-n", r"N;N;P", LINES1]);
@@ -2109,6 +2310,111 @@ fn write_first_line_with_w_command_is_non_posix() {
         .stderr_is("sed: -e expression #1, char 1: unknown command: `W'\n");
 }
 
+#[test]
+fn sandbox_rejects_read_one_line_command() {
+    new_ucmd!()
+        .args(&["--sandbox", "R /tmp/out", LINES1])
+        .fails()
+        .stderr_contains("e/r/w commands disabled in sandbox mode");
+}
+
+#[test]
+fn read_one_line_with_r_command_is_non_posix() {
+    new_ucmd!()
+        .args(&["--posix", "R /tmp/out"])
+        .fails()
+        .code_is(1)
+        .stderr_is("sed: -e expression #1, char 1: unknown command: `R'\n");
+}
+
+#[test]
+fn read_one_line_appends_even_with_suppressed_autoprint() -> std::io::Result<()> {
+    let temp = NamedTempFile::new()?;
+    fs::write(temp.path(), "x1\nx2\n")?;
+    let cmd = format!("R {}", temp.path().display());
+
+    // `-n` suppresses the pattern space auto-print, but `R` still queues the
+    // file's lines to the output stream (like `a`/`r`).
+    new_ucmd!()
+        .args(&["-n", "-e", &cmd])
+        .pipe_in("a\nb\n")
+        .succeeds()
+        .stdout_is("x1\nx2\n");
+
+    Ok(())
+}
+
+#[test]
+fn read_one_line_preserves_last_line_without_newline() -> std::io::Result<()> {
+    let temp = NamedTempFile::new()?;
+    // Final line has no trailing newline.
+    fs::write(temp.path(), "N1\nN2")?;
+    let cmd = format!("R {}", temp.path().display());
+
+    // The unterminated last line is emitted verbatim, with no newline added.
+    new_ucmd!()
+        .args(&["-e", &cmd])
+        .pipe_in("a\nb\n")
+        .succeeds()
+        .stdout_is("a\nN1\nb\nN2");
+
+    Ok(())
+}
+
+#[test]
+fn read_one_line_honors_address_and_advances_only_when_run() -> std::io::Result<()> {
+    let temp = NamedTempFile::new()?;
+    fs::write(temp.path(), "f1\nf2\nf3\n")?;
+    let cmd = format!("2R {}", temp.path().display());
+
+    // `R` runs only on the matched cycle, so the cursor advances only then:
+    // line 2 pulls the file's first line, other cycles read nothing.
+    new_ucmd!()
+        .args(&["-e", &cmd])
+        .pipe_in("a\nb\nc\n")
+        .succeeds()
+        .stdout_is("a\nb\nf1\nc\n");
+
+    Ok(())
+}
+
+#[test]
+fn read_one_line_distinct_files_have_independent_cursors() -> std::io::Result<()> {
+    let f1 = NamedTempFile::new()?;
+    let f2 = NamedTempFile::new()?;
+    fs::write(f1.path(), "f1\nf2\nf3\n")?;
+    fs::write(f2.path(), "x1\nx2\n")?;
+    let r1 = format!("R {}", f1.path().display());
+    let r2 = format!("R {}", f2.path().display());
+
+    // Each `R` reads from its own file and advances its own cursor; the
+    // shorter file simply runs out first.
+    new_ucmd!()
+        .args(&["-e", &r1, "-e", &r2])
+        .pipe_in("a\nb\nc\n")
+        .succeeds()
+        .stdout_is("a\nf1\nx1\nb\nf2\nx2\nc\nf3\n");
+
+    Ok(())
+}
+
+#[test]
+fn read_one_line_same_file_shares_cursor() -> std::io::Result<()> {
+    let temp = NamedTempFile::new()?;
+    fs::write(temp.path(), "l1\nl2\n")?;
+    let cmd = format!("R {}", temp.path().display());
+
+    // Both `R` commands name the same file, so they share one cursor and read
+    // successive lines ("l1" then "l2") rather than each restarting at "l1".
+    new_ucmd!()
+        .args(&["-e", &cmd, "-e", &cmd])
+        .pipe_in("a\n")
+        .succeeds()
+        .stdout_is("a\nl1\nl2\n");
+
+    Ok(())
+}
+
 ////////////////////////////////////////////////////////////
 // =, l, F commands
 check_output!(number_continuous, ["/l2_/=", LINES1, LINES2]);
@@ -2241,6 +2547,48 @@ fn in_place_edit_continues_past_an_unreadable_file() -> std::io::Result<()> {
     Ok(())
 }
 
+// `sed -i SCRIPT FILE`: the argument after `-i` is the script, not a suffix.
+#[test]
+fn in_place_edit_script_after_bare_i() -> std::io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("input");
+
+    std::fs::write(&path, "hello, world\n")?;
+
+    new_ucmd!()
+        .args(&["-i", "s/world/universe/", path.to_str().unwrap()])
+        .succeeds();
+
+    let actual = std::fs::read_to_string(&path)?;
+    assert_eq!(actual, "hello, universe\n");
+    Ok(())
+}
+
+// As in GNU sed, BSD's detached suffix is a script or an input file.
+#[test]
+fn in_place_edit_detached_suffix_is_not_suffix() -> std::io::Result<()> {
+    let script = "s/world/universe/";
+    let cases: &[(&[&str], &str)] = &[
+        (&["-i", "", "-e", script], ""),
+        (&["-i", ".bak", "-e", script], ".bak"),
+        // The empty argument is the script, and the script is an input file.
+        (&["-i", "", script], "s/world/universe/"),
+    ];
+    for (args, missing) in cases {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("input");
+        std::fs::write(&path, "hello, world\n")?;
+
+        new_ucmd!()
+            .args(args)
+            .arg(&path)
+            .fails()
+            .code_is(2)
+            .stderr_contains(format!("can't read {missing}: "));
+    }
+    Ok(())
+}
+
 #[test]
 fn in_place_edit_backup() -> std::io::Result<()> {
     let dir = tempfile::tempdir()?;
@@ -2264,6 +2612,51 @@ fn in_place_edit_backup() -> std::io::Result<()> {
     let backup = std::fs::read_to_string(&backup_path)?;
     assert_eq!(backup, "hello, world\n");
 
+    Ok(())
+}
+
+#[test]
+fn in_place_edit_backup_forms() -> std::io::Result<()> {
+    for (arg, expected) in [
+        ("-i.bak", "hello, universe\nhello, universe\n"),
+        ("--in-place=.bak", "hello, universe\nhello, universe\n"),
+        ("-ni.bak", "hello, universe\n"),
+    ] {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("input");
+        std::fs::write(&path, "hello, world\n")?;
+
+        new_ucmd!()
+            .args(&[arg, "s/world/universe/p", path.to_str().unwrap()])
+            .succeeds();
+
+        assert_eq!(std::fs::read_to_string(&path)?, expected, "{arg}");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("input.bak"))?,
+            "hello, world\n",
+            "{arg}"
+        );
+    }
+    Ok(())
+}
+
+// As in GNU sed, the value of `-f` is not taken as `-i`.
+#[test]
+fn script_file_named_like_in_place_option() -> std::io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    std::fs::write(dir.path().join("-ifoo.sed"), "s/world/universe/\n")?;
+    std::fs::write(dir.path().join("input"), "hello, world\n")?;
+
+    new_ucmd!()
+        .current_dir(dir.path())
+        .args(&["-f", "-ifoo.sed", "input"])
+        .succeeds()
+        .stdout_is("hello, universe\n");
+
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("input"))?,
+        "hello, world\n"
+    );
     Ok(())
 }
 
@@ -2401,6 +2794,140 @@ fn in_place_edit_symlink_replaced_with_backup() -> Result<(), Box<dyn std::error
     Ok(())
 }
 
+// -i implies -s: each file is edited as a separate stream.
+
+/// Create two input files in a fresh temporary directory.
+/// The returned directory must be kept alive for the paths to stay valid.
+fn two_inputs(
+    first: &str,
+    second: &str,
+) -> std::io::Result<(tempfile::TempDir, std::path::PathBuf, std::path::PathBuf)> {
+    let dir = tempfile::tempdir()?;
+    let path1 = dir.path().join("input1");
+    let path2 = dir.path().join("input2");
+    std::fs::write(&path1, first)?;
+    std::fs::write(&path2, second)?;
+    Ok((dir, path1, path2))
+}
+
+#[test]
+fn in_place_edit_separate() -> std::io::Result<()> {
+    let a = "a1\na2\na3\n";
+    let b = "b1\nb2\nb3\n";
+
+    // Arguments, the two inputs, and the two expected results.
+    let cases: &[(&[&str], &str, &str, &str, &str)] = &[
+        // $ is the last line of each file, and line numbers restart.
+        (&["-i", "-e", "$d"], a, b, "a1\na2\n", "b1\nb2\n"),
+        (&["-i", "-e", "1d"], a, b, "a2\na3\n", "b2\nb3\n"),
+        (
+            &["-i", "-e", "="],
+            a,
+            b,
+            "1\na1\n2\na2\n3\na3\n",
+            "1\nb1\n2\nb2\n3\nb3\n",
+        ),
+        // A range left open at the end of a file does not continue into the next.
+        (&["-i", "-e", "/a3/,/b2/d"], a, b, "a1\na2\n", b),
+        // N does not join the last line of one file with the first of the next.
+        (
+            &["-i", "-e", r"N;s/\n/+/"],
+            a,
+            b,
+            "a1+a2\na3\n",
+            "b1+b2\nb3\n",
+        ),
+        // Lines collected in the hold space stay in their own file.
+        (
+            &["-i", "-e", r"H;$!d;x;s/\n/,/g"],
+            a,
+            b,
+            ",a1,a2,a3\n",
+            ",b1,b2,b3\n",
+        ),
+        // Q on the last line of the first file: the second one is never opened.
+        (&["-i", "-e", "$Q"], a, b, "a1\na2\n", b),
+        // q still quits for good, leaving the second file alone.
+        (&["-i", "-e", "2q"], a, b, "a1\na2\n", b),
+        // With -n the pending N is dropped rather than carried into the next file.
+        (
+            &["-n", "-i", "-e", r"N;s/\n/+/;p"],
+            a,
+            b,
+            "a1+a2\n",
+            "b1+b2\n",
+        ),
+        (&["-n", "-i", "-e", "N;p"], "a1\n", b, "", "b1\nb2\n"),
+    ];
+
+    for (args, first, second, expected1, expected2) in cases {
+        let (_dir, path1, path2) = two_inputs(first, second)?;
+        let mut argv = args.to_vec();
+        argv.push(path1.to_str().unwrap());
+        argv.push(path2.to_str().unwrap());
+
+        new_ucmd!().args(&argv).succeeds();
+
+        assert_eq!(
+            std::fs::read_to_string(&path1)?,
+            *expected1,
+            "first file, {args:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path2)?,
+            *expected2,
+            "second file, {args:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn in_place_edit_separate_backup() -> std::io::Result<()> {
+    let (dir, path1, path2) = two_inputs("a1\na2\na3\n", "b1\nb2\nb3\n")?;
+
+    new_ucmd!()
+        .args(&[
+            "-i.bak",
+            "-e",
+            "$d",
+            path1.to_str().unwrap(),
+            path2.to_str().unwrap(),
+        ])
+        .succeeds();
+
+    assert_eq!(std::fs::read_to_string(&path1)?, "a1\na2\n");
+    assert_eq!(std::fs::read_to_string(&path2)?, "b1\nb2\n");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("input1.bak"))?,
+        "a1\na2\na3\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("input2.bak"))?,
+        "b1\nb2\nb3\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn join_lines_quiet_separate() -> std::io::Result<()> {
+    let (_dir, path1, path2) = two_inputs("a1\na2\na3\n", "b1\nb2\nb3\n")?;
+
+    // The same pending N, with -s instead of -i, writing to standard output.
+    new_ucmd!()
+        .args(&[
+            "-n",
+            "-s",
+            "-e",
+            r"N;s/\n/+/;p",
+            path1.to_str().unwrap(),
+            path2.to_str().unwrap(),
+        ])
+        .succeeds()
+        .stdout_is("a1+a2\nb1+b2\n");
+    Ok(())
+}
+
 ////////////////////////////////////////////////////////////
 // Large complex scripts
 
@@ -2499,6 +3026,36 @@ fn test_incomplete_test_command_posix() {
 }
 
 #[test]
+fn test_error_at_end_of_script_keeps_its_position() {
+    // The script is exhausted when the error is found: report its last line,
+    // as GNU sed does ("-e expression #1").
+    new_ucmd!()
+        .args(&["s/a/b\\"])
+        .fails()
+        .code_is(1)
+        .stderr_is("sed: -e expression #1, char 6: unterminated `s' command\n");
+}
+
+#[test]
+fn test_error_at_end_of_script_file_keeps_its_position() {
+    // The replacement on the last line of a script file runs past its end:
+    // report that file and line.
+    let mut script = NamedTempFile::new().expect("create temporary sed script");
+    script
+        .write_all(b"p\n$!d\ns/one/two\\")
+        .expect("write temporary sed script");
+    let script_path = script.path().to_str().expect("temporary path is UTF-8");
+
+    new_ucmd!()
+        .args(&["-f", script_path])
+        .fails()
+        .code_is(1)
+        .stderr_is(format!(
+            "sed: {script_path}:3:10: error: unterminated `s' command\n"
+        ));
+}
+
+#[test]
 fn test_empty_text_commands_fail() {
     for command in ["a", "c", "i"] {
         new_ucmd!()
@@ -2583,6 +3140,73 @@ fn test_step_end_non_posix() {
         .fails()
         .code_is(1)
         .stderr_is("sed: -e expression #1, char 4: ~step is invalid in POSIX mode\n");
+}
+
+#[test]
+fn test_step_without_number_is_zero() {
+    // `N~` and `N,~` select line N alone, like a step of 0.
+    for script in ["3~=", "3,~=", "3,~0="] {
+        new_ucmd!()
+            .args(&["-n", script])
+            .pipe_in("q\nr\ns\nt\n")
+            .succeeds()
+            .stdout_is("3\n");
+    }
+}
+
+#[test]
+fn test_step_match_zero_closes_range() {
+    // `3~0` selects line 3 alone, so `c` prints its text there.
+    new_ucmd!()
+        .args(&["3~0c\\X"])
+        .pipe_in("1\n2\n3\n4\n5\n")
+        .succeeds()
+        .stdout_is("1\n2\nX\n4\n5\n");
+}
+
+#[test]
+fn test_step_non_numeric() {
+    for (script, column) in [("1~/x/p", 6), ("1,~/x/p", 7)] {
+        new_ucmd!()
+            .args(&[script])
+            .fails()
+            .code_is(1)
+            .stderr_is(format!(
+                "sed: -e expression #1, char {column}: ~step can only be specified through numeric values\n"
+            ));
+    }
+}
+
+#[test]
+fn test_step_without_number_at_end_of_line() {
+    new_ucmd!()
+        .args(&["7~"])
+        .fails()
+        .code_is(1)
+        .stderr_is("sed: -e expression #1, char 2: missing command\n");
+}
+
+#[test]
+fn test_addr0_step_zero() {
+    // A missing ~step counts as 0, so `0~` is address-0 misuse like `0~0`.
+    new_ucmd!()
+        .args(&["0~p"])
+        .fails()
+        .code_is(1)
+        .stderr_is("sed: -e expression #1, char 3: invalid usage of line address 0\n");
+}
+
+#[test]
+fn test_comma_without_second_address() {
+    for (script, column) in [("5,", 2), ("5,=", 3), ("5, x", 4)] {
+        new_ucmd!()
+            .args(&[script])
+            .fails()
+            .code_is(1)
+            .stderr_is(format!(
+                "sed: -e expression #1, char {column}: unexpected `,'\n"
+            ));
+    }
 }
 
 // The following test diverse ways in which regexes are matched.

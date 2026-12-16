@@ -12,8 +12,12 @@ use crate::sed::command::ProcessingContext;
 use crate::sed::script_char_provider::ScriptCharProvider;
 use crate::sed::script_line_provider::ScriptLineProvider;
 
+use std::env;
+use std::io::{IsTerminal, stderr};
 use std::rc::Rc;
 
+use unicode_width::UnicodeWidthChar;
+use uucore::diagnostics;
 use uucore::display::Quotable;
 use uucore::error::{UResult, USimpleError};
 
@@ -23,6 +27,9 @@ pub struct ScriptLocation {
     pub input_name: Rc<str>,  // Shared input name
     pub line_number: usize,   // 1-based line number
     pub column_number: usize, // 1-based column number
+    /// The script line, for errors raised after it was consumed.
+    /// `None` when diagnostics are off.
+    pub line_text: Option<Rc<str>>,
 }
 
 impl Default for ScriptLocation {
@@ -31,6 +38,7 @@ impl Default for ScriptLocation {
             input_name: Rc::from("<unknown>"),
             line_number: 1,
             column_number: 1,
+            line_text: None,
         }
     }
 }
@@ -42,6 +50,13 @@ impl ScriptLocation {
             line_number: lines.get_line_number(),
             column_number: char_column(line),
             input_name: Rc::from(lines.get_input_name()),
+            // Asked per location, not cached for the process: an embedder runs
+            // many scripts in one process, with stderr a terminal for some only.
+            line_text: if diagnostics::enabled() {
+                line.line_text()
+            } else {
+                None
+            },
         }
     }
 }
@@ -66,6 +81,110 @@ pub(crate) fn location_prefix(input_name: &str, line_number: usize, column: usiz
     }
 }
 
+/// Format `msg` as an error at the given script position, followed by the
+/// offending script line, underlined, when diagnostics are enabled.
+fn script_error(
+    input_name: &str,
+    line_number: usize,
+    column_number: usize,
+    line_text: Option<&str>,
+    msg: impl ToString,
+) -> String {
+    let message = format!(
+        "{}: {}",
+        location_prefix(input_name, line_number, column_number),
+        msg.to_string()
+    );
+    // Line 0: the script was exhausted, so there is no line to show.
+    if !diagnostics::enabled() || line_number == 0 {
+        return message;
+    }
+    // A script line that is not valid UTF-8 cannot be drawn.
+    let Some(text) = line_text.filter(|text| !text.is_empty()) else {
+        return message;
+    };
+
+    // `column_number` is a 1-based byte column; at end of line it names the
+    // last byte, as GNU's own column does, which may fall inside a character.
+    let Some(prefix) =
+        text.get(..diagnostics::floor_boundary(text, column_number.saturating_sub(1)))
+    else {
+        return message;
+    };
+    let drawn = render_snippet(
+        input_name,
+        line_number,
+        column_number,
+        text,
+        prefix,
+        use_color(),
+    );
+    format!("{message}\n{drawn}")
+}
+
+/// Whether the underline is colored. uucore's diagnostics make the same
+/// check but keep it private.
+fn use_color() -> bool {
+    env::var_os("NO_COLOR").is_none() && stderr().is_terminal()
+}
+
+/// Draw `text` as line `line_number` of `input_name`, underlining the
+/// character that follows `prefix`, in the layout uucore's diagnostics use:
+///
+/// ```text
+///    ╭─[ <script argument 1>:1:7 ]
+///    │
+///  1 │ s/a/b/q
+///    │       ─
+/// ───╯
+/// ```
+fn render_snippet(
+    input_name: &str,
+    line_number: usize,
+    column_number: usize,
+    text: &str,
+    prefix: &str,
+    color: bool,
+) -> String {
+    let number = line_number.to_string();
+    let margin = " ".repeat(number.len() + 2);
+    // Pad by display width so the underline lines up with the character
+    // above it; tabs are kept as they are, since their width depends on the
+    // terminal.
+    let indent: String = prefix
+        .chars()
+        .flat_map(|c| {
+            let (fill, width) = if c == '\t' {
+                ('\t', 1)
+            } else {
+                (' ', c.width().unwrap_or(0))
+            };
+            std::iter::repeat_n(fill, width)
+        })
+        .collect();
+    // As wide as the offending character; one column past the end of line.
+    let width = text[prefix.len()..]
+        .chars()
+        .next()
+        .and_then(UnicodeWidthChar::width)
+        .unwrap_or(1)
+        .max(1);
+    let underline = "─".repeat(width);
+    let underline = if color {
+        format!("\x1b[31m{underline}\x1b[0m")
+    } else {
+        underline
+    };
+    format!(
+        "{margin}╭─[ {input_name}:{line_number}:{column_number} ]\n\
+         {margin}│\n\
+         \x20{number} │ {text}\n\
+         {margin}│ {indent}{underline}\n\
+         {rule}╯",
+        rule = "─".repeat(margin.len()),
+    )
+}
+
 /// Fail with msg as a compile error at the provider location.
 /// The error's exit code is 1 (compilation phase).
 pub fn compilation_error<T>(
@@ -75,14 +194,12 @@ pub fn compilation_error<T>(
 ) -> UResult<T> {
     Err(USimpleError::new(
         1,
-        format!(
-            "{}: {}",
-            location_prefix(
-                lines.get_input_name(),
-                lines.get_line_number(),
-                char_column(line)
-            ),
-            msg.to_string()
+        script_error(
+            lines.get_input_name(),
+            lines.get_line_number(),
+            char_column(line),
+            str::from_utf8(line.get_line()).ok(),
+            msg,
         ),
     ))
 }
@@ -104,14 +221,12 @@ fn char_column(line: &ScriptCharProvider) -> usize {
 fn location_error<T>(location: &ScriptLocation, msg: impl ToString, exit_code: i32) -> UResult<T> {
     Err(USimpleError::new(
         exit_code,
-        format!(
-            "{}: {}",
-            location_prefix(
-                &location.input_name,
-                location.line_number,
-                location.column_number,
-            ),
-            msg.to_string()
+        script_error(
+            &location.input_name,
+            location.line_number,
+            location.column_number,
+            location.line_text.as_deref(),
+            msg,
         ),
     ))
 }
@@ -161,8 +276,15 @@ pub fn input_runtime_error<T>(
 /// `s' command ``, `sed 'y/a'` -> `` unterminated `y' command ``, `sed 's/[[:alpha/x/'` (an
 /// unclosed POSIX class inside an `s` pattern) -> the same `` unterminated `s' command `` as any
 /// other unterminated regex, not a class-specific message).
-pub fn remap_unterminated<T>(result: UResult<T>, replacement: &str) -> UResult<T> {
-    result.map_err(|error| {
+pub fn remap_unterminated<T>(
+    result: UResult<T>,
+    lines: &ScriptLineProvider,
+    line: &ScriptCharProvider,
+    replacement: &str,
+) -> UResult<T> {
+    result.or_else(|error| {
+        // Rebuild each generic error at the position where parsing stopped and replace only an
+        // exact match, so the script's name and text, which may hold anything, are never edited.
         let message = error.to_string();
         for generic in [
             "unterminated regular expression",
@@ -170,10 +292,34 @@ pub fn remap_unterminated<T>(result: UResult<T>, replacement: &str) -> UResult<T
             "unterminated transliteration string",
             "Unterminated POSIX character class, equivalence or collating symbol",
         ] {
-            if let Some(prefix) = message.strip_suffix(generic) {
-                return USimpleError::new(1, format!("{prefix}{replacement}"));
+            if compilation_error::<()>(lines, line, generic)
+                .is_err_and(|generic| generic.to_string() == message)
+            {
+                return compilation_error(lines, line, replacement);
             }
         }
-        error
+        Err(error)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The integration tests check the layout; they cannot get color, as
+    // their stderr is not a terminal.
+    #[test]
+    fn the_underline_is_red_when_colored() {
+        let drawn = render_snippet("f.sed", 1, 7, "s/a/b/q", "s/a/b/", true);
+        assert_eq!(
+            drawn,
+            concat!(
+                "   ╭─[ f.sed:1:7 ]\n",
+                "   │\n",
+                " 1 │ s/a/b/q\n",
+                "   │       \x1b[31m─\x1b[0m\n",
+                "───╯",
+            )
+        );
+    }
 }

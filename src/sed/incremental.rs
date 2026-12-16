@@ -16,7 +16,7 @@ use crate::sed::compiler::compile;
 use crate::sed::fast_io::{IOChunk, OutputBuffer};
 use crate::sed::named_writer;
 use crate::sed::processor::{KnownLast, process_line};
-use crate::sed::{build_context, get_scripts_files, normalize_in_place, uu_app};
+use crate::sed::{build_context, get_scripts_files, parse_args};
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::io::{self, Write};
@@ -74,13 +74,11 @@ impl Engine {
         // `ClapErrorWrapper::code`'s own convention exactly (0 for `--help`/`--version`,
         // since GNU exits 0 for both; 1 for every other clap usage error) rather than
         // `clap::Error::exit_code()`, which is 2 for a plain usage error — GNU's sed uses 1.
-        let matches = uu_app()
-            .try_get_matches_from(normalize_in_place(args))
-            .map_err(|error| {
-                use clap::error::ErrorKind::{DisplayHelp, DisplayVersion};
-                let code = i32::from(!matches!(error.kind(), DisplayHelp | DisplayVersion));
-                uucore::error::USimpleError::new(code, error.to_string())
-            })?;
+        let matches = parse_args(args).map_err(|error| {
+            use clap::error::ErrorKind::{DisplayHelp, DisplayVersion};
+            let code = i32::from(!matches!(error.kind(), DisplayHelp | DisplayVersion));
+            uucore::error::USimpleError::new(code, error.to_string())
+        })?;
         let (scripts, files) = get_scripts_files(&matches)?;
         let mut context = build_context(&matches)?;
         context.no_exec = true;
