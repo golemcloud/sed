@@ -1324,18 +1324,6 @@ fn n_at_true_eof_does_not_add_a_missing_terminator() {
         .stdout_is_bytes(b"a\n");
 }
 
-/// Once `N` has already joined a line, a *later* `N` reaching end of input in the same cycle
-/// (reached through `D`'s restart-without-reading) gets a terminator added regardless of the
-/// actual last line's own — a genuine GNU quirk, verified against the oracle both ways.
-#[test]
-fn n_at_eof_after_d_restart_adds_a_terminator_even_when_the_last_line_lacks_one() {
-    new_ucmd!()
-        .args(&["-e", "N", "-e", "D"])
-        .pipe_in(b"a\nb".to_vec())
-        .succeeds()
-        .stdout_is_bytes(b"b\n");
-}
-
 /// `-s` inserts the record terminator between two file operands when the first one's last
 /// line lacked one, carrying `pending_newline` across `InPlace::begin`'s per-file
 /// `OutputBuffer` (FB-078/FA-077's `-s`-interaction discovery) — `N` reaches true end of
@@ -1355,6 +1343,50 @@ fn n_at_eof_terminator_carries_across_file_operands_with_separate() {
         .arg(dir.path().join("f2"))
         .succeeds()
         .stdout_is_bytes(b"a\nb");
+}
+
+/// A line without a terminator gets one only before the next output, also when that output
+/// comes from the next file operand, so only output that ends the run can lack one. Verified
+/// against the oracle.
+#[test]
+#[cfg(unix)]
+fn unterminated_file_ends_its_line_before_the_next_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let nl = dir.path().join("nl");
+    let b = dir.path().join("b");
+    let empty = dir.path().join("empty");
+    std::fs::write(&nl, b"x").unwrap();
+    std::fs::write(&b, b"4\n5\n").unwrap();
+    std::fs::write(&empty, b"").unwrap();
+    for (args, expected) in [
+        (vec![String::new()], &b"x\n4\n5\n"[..]),
+        (vec!["-n".into(), "p".into()], b"x\n4\n5\n"),
+        (vec!["N;N".into()], b"x\n4\n5\n"),
+        (vec!["l".into()], b"x$\nx\n4$\n4\n5$\n5\n"),
+        (vec!["-n".into(), "1p".into()], b"x"),
+        (vec!["1!G;h;$!d".into()], b"5\n4\nx"),
+    ] {
+        new_ucmd!()
+            .args(&args)
+            .arg(&nl)
+            .arg(&empty)
+            .arg(&b)
+            .succeeds()
+            .stdout_is_bytes(expected);
+    }
+    new_ucmd!()
+        .args(&["-z", ""])
+        .arg(&nl)
+        .arg(&b)
+        .succeeds()
+        .stdout_is_bytes(b"x\x004\n5\n");
+    new_ucmd!()
+        .arg("")
+        .arg(&b)
+        .arg(&nl)
+        .arg(&empty)
+        .succeeds()
+        .stdout_is_bytes(b"4\n5\nx");
 }
 
 /// Without `-s`, two file operands form one continuous stream: `N` reads straight across the
@@ -1377,9 +1409,477 @@ fn n_joins_across_file_operands_without_separate() {
         .stdout_is_bytes(b"a\nb");
 }
 
-/// Reject raw invalid UTF-8 transliteration script bytes in UTF-8 mode.
+/// Case conversion follows GNU 4.9. In the C locale it cases ASCII letters, leaves other ASCII
+/// bytes, and writes `\xff` for each byte above ASCII it converts; bytes outside a conversion
+/// stay. In a UTF-8 locale it converts valid characters one at a time, and invalid UTF-8 stays
+/// as it is while still using up a `\u`. Verified against the oracle.
 #[test]
-fn trans_raw_invalid_script_byte_rejected_in_c_utf8_locale() {
+fn case_conversion_follows_the_locale() {
+    for (locale, script, input, expected) in [
+        (
+            "C",
+            r"s/.*/\U&/",
+            &b"\xffa\xe9b\n"[..],
+            &b"\xffA\xffB\n"[..],
+        ),
+        ("C", r"s/.*/\U&/", "éa\n".as_bytes(), b"\xff\xffA\n"),
+        ("C", r"s/.*/\U&/", b"a!0\x7f\n", b"A!0\x7f\n"),
+        ("C", r"s/.*/\u&/", b"\xffab\n", b"\xffab\n"),
+        ("C", r"s/.*/\l&/", b"\x80A\n", b"\xffA\n"),
+        ("C", r"s/.*/\L&\E\x80/", b"A\xe9\n", b"a\xff\x80\n"),
+        ("C.UTF-8", r"s/a/\U\xff&\xe9/", b"a\n", b"\xffA\xe9\n"),
+        ("C.UTF-8", r"s/a/\u\xff&/", b"a\n", b"\xffa\n"),
+        (
+            "C.UTF-8",
+            r"s/.*/\U&/",
+            "éa\n".as_bytes(),
+            "ÉA\n".as_bytes(),
+        ),
+        (
+            "C.UTF-8",
+            r"s/.*/\L&/",
+            "ΣΑΣ ΑΣ\n".as_bytes(),
+            "σασ ασ\n".as_bytes(),
+        ),
+    ] {
+        new_ucmd!()
+            .env("LC_ALL", locale)
+            .arg(script)
+            .pipe_in(input.to_vec())
+            .succeeds()
+            .stdout_is_bytes(expected);
+    }
+}
+
+/// In a UTF-8 locale case conversion maps one character to one character: a character whose
+/// full mapping has more than one character keeps its simple mapping, or stays as it is when
+/// it has none. Verified against the oracle over every code point.
+#[test]
+fn case_conversion_maps_one_character_to_one_character() {
+    for (script, input, expected) in [
+        (r"s/.*/\U&/", "ßﬁŉǰ\n", "ßﬁŉǰ\n"),
+        (r"s/.*/\u&/", "ß\n", "ß\n"),
+        (r"s/.*/\L&/", "İ\n", "i\n"),
+        (r"s/.*/\l&/", "İX\n", "iX\n"),
+        (r"s/.*/\U&/", "ᾀᾗᾧᾳῃῳ\n", "ᾈᾟᾯᾼῌῼ\n"),
+        (r"s/.*/\L&/", "ᾈᾼ\n", "ᾀᾳ\n"),
+        (r"s/.*/\U&/", "éσ\n", "ÉΣ\n"),
+    ] {
+        new_ucmd!()
+            .env("LC_ALL", "C.UTF-8")
+            .arg(script)
+            .pipe_in(input)
+            .succeeds()
+            .stdout_is(expected);
+    }
+}
+
+/// A `\L`, `\U` or `\E` cancels a pending `\u` or `\l`, while a `\u` or `\l` after `\U` or
+/// `\L` still converts the next character. Verified against the oracle.
+#[test]
+fn case_span_conversion_cancels_a_pending_next_character_conversion() {
+    for (locale, script, input, expected) in [
+        ("C.UTF-8", r"s/.*/\u\L&/", "hELLO\n", "hello\n"),
+        ("C", r"s/.*/\u\L&/", "hELLO\n", "hello\n"),
+        ("C.UTF-8", r"s/.*/\l\U&/", "hello\n", "HELLO\n"),
+        ("C.UTF-8", r"s/foo/\u\Ezap/", "foo\n", "zap\n"),
+        (
+            "C.UTF-8",
+            r"s/\(foo\) \(bar\)/\u\L\1 \U\2/",
+            "foo bar\n",
+            "foo BAR\n",
+        ),
+        ("C.UTF-8", r"s/\(x*\)\(ab\)/\u\1\L\2/", "ab\n", "ab\n"),
+        ("C.UTF-8", r"s/.*/\L\u&/", "hELLO\n", "Hello\n"),
+        ("C.UTF-8", r"s/.*/\U\l&/", "hello\n", "hELLO\n"),
+    ] {
+        new_ucmd!()
+            .env("LC_ALL", locale)
+            .arg(script)
+            .pipe_in(input)
+            .succeeds()
+            .stdout_is(expected);
+    }
+}
+
+/// A `?` or `\?` stacked on a quantifier makes the quantified atom optional, so `X+?` reads as
+/// `(X+)?`, greedy, in BREs and EREs alike. Verified against the oracle.
+#[test]
+fn question_mark_after_a_quantifier_makes_it_optional() {
+    for (args, input, expected) in [
+        (&["-E", "s/a+?/X/"][..], "b\n", "Xb\n"),
+        (&["-E", "s/a{2,3}?b/X/"], "ab\n", "aX\n"),
+        (&["-E", "s/a{2,3}?b/X/"], "aaab\n", "X\n"),
+        (&["-E", "s/a+?/X/g"], "aaab\n", "XbX\n"),
+        (&["-E", "s/(a)+??/X/2"], "aaab\n", "aaabX\n"),
+        (&["-E", "s/[a]+?/X/g"], "aaab\n", "XbX\n"),
+        (&["-E", "s/é+?/X/g"], "ééb\n", "XbX\n"),
+        (&["s/a\\+\\?/X/"], "b\n", "Xb\n"),
+        (&["s/a\\{2\\}\\?b/X/"], "ab\n", "aX\n"),
+        (&["s/\\(ab\\)\\{2\\}\\?c/X/"], "abc\n", "abX\n"),
+        (&["s/a*\\?/X/"], "aaab\n", "Xb\n"),
+    ] {
+        new_ucmd!()
+            .env("LC_ALL", "C.UTF-8")
+            .args(args)
+            .pipe_in(input)
+            .succeeds()
+            .stdout_is(expected);
+    }
+}
+
+/// In a UTF-8 locale `[[:alpha:]]` matches any letter, while `[:alpha:]` after an escaped `[`
+/// is literal text. Verified against the oracle.
+#[test]
+fn alpha_class_is_unicode_only_inside_a_bracket_expression() {
+    for (args, input, expected) in [
+        (&[r"s/\[:alpha:]/X/"][..], "a[:alpha:]b\n", "aXb\n"),
+        (&["-E", r"s/\[:alpha:]/X/"], "a[:alpha:]b\n", "aXb\n"),
+        (&["s/[[:alpha:]]/X/g"], "aé1\n", "XX1\n"),
+        (&["s/[^[:alpha:]]/X/g"], "aé1\n", "aéX\n"),
+    ] {
+        new_ucmd!()
+            .env("LC_ALL", "C.UTF-8")
+            .args(args)
+            .pipe_in(input)
+            .succeeds()
+            .stdout_is(expected);
+    }
+}
+
+/// Inside a bracket expression a backslash that starts no character escape is a literal
+/// backslash, and the character after it is an ordinary member: `[\<]` matches `\` and `<`,
+/// and `[\]` closes after the backslash. `\n` and the other character escapes except `\b`
+/// still work there. Verified against the oracle.
+#[test]
+fn backslash_in_a_bracket_expression_is_literal() {
+    for (args, input, expected) in [
+        (&[r"s/[\<]/X/g"][..], "a<\\b\n", "aXXb\n"),
+        (&["-E", r"s/[\>]/X/g"], "a>\\b\n", "aXXb\n"),
+        (&[r"s/[\b]/X/g"], "ab\\\n", "aXX\n"),
+        (&[r"s/[\w]/X/g"], "aw\\\n", "aXX\n"),
+        (&[r"s/[\]/X/g"], "a\\]\n", "aX]\n"),
+        (&[r"s/[^\^]/X/g"], "a\\^\n", "X\\^\n"),
+        (&[r"s/[\/]/X/g"], "a/\\\n", "aXX\n"),
+        (&[r"s/[\é]/X/g"], "é\\b\n", "XXb\n"),
+        (&[r"N;s/[\n]/X/"], "a\nb\n", "aXb\n"),
+        (&[r"s/[\t]/X/"], "a\tb\n", "aXb\n"),
+    ] {
+        new_ucmd!()
+            .env("LC_ALL", "C.UTF-8")
+            .args(args)
+            .pipe_in(input)
+            .succeeds()
+            .stdout_is(expected);
+    }
+}
+
+/// A `[` inside a bracket expression that starts no `[:`, `[.` or `[=` is a literal member.
+/// Verified against the oracle.
+#[test]
+fn open_bracket_in_a_bracket_expression_is_literal() {
+    for (args, input, expected) in [
+        (&["s/[[]/X/g"][..], "a[b\n", "aXb\n"),
+        (&["s/[a[b]/X/g"], "a[bc\n", "XXXc\n"),
+        (&["-E", "s/[[a]/X/g"], "a[b\n", "XXb\n"),
+        (&[r"s/[\[]/X/g"], "a[\\b\n", "aXXb\n"),
+    ] {
+        new_ucmd!()
+            .args(args)
+            .pipe_in(input)
+            .succeeds()
+            .stdout_is(expected);
+    }
+}
+
+/// In a UTF-8 locale the bytes of a `y` operand, from escapes or not, form characters, and a
+/// byte that forms none maps only that byte where it forms no character in the input either.
+/// Verified against the oracle.
+#[test]
+fn transliteration_byte_escapes_form_characters_in_utf8() {
+    for (script, input, expected) in [
+        (r"y/\xc3/X/", &b"a\xc3\xa9b\n"[..], &b"a\xc3\xa9b\n"[..]),
+        (r"y/\xc3/X/", b"a\xc3b\n", b"aXb\n"),
+        (r"y/a\xc3/XY/", b"a\xc3\xa9b\xc3\n", b"X\xc3\xa9bY\n"),
+        (r"y/\xc3\xa9/X/", b"a\xc3\xa9b\n", b"aXb\n"),
+        (r"y/é/\xc3/", b"a\xc3\xa9b\n", b"a\xc3b\n"),
+        (r"y/\xc3/é/", b"a\xc3b\n", b"a\xc3\xa9b\n"),
+        (r"y/ab/\xc3\xa9Z/", b"ab\n", b"\xc3\xa9Z\n"),
+        (r"y/é/X/", b"a\xff\xc3\xa9\n", b"a\xffX\n"),
+        ("y/\u{ff}/Y/", b"\xc3\xbf\xff\n", b"Y\xff\n"),
+    ] {
+        new_ucmd!()
+            .env("LC_ALL", "C.UTF-8")
+            .arg(script)
+            .pipe_in(input.to_vec())
+            .succeeds()
+            .stdout_is_bytes(expected);
+    }
+    for script in [r"y/\xc3\xa9/XY/", r"y/ab/\xc3\xa9/"] {
+        new_ucmd!()
+            .env("LC_ALL", "C.UTF-8")
+            .arg(script)
+            .pipe_in("ab\n")
+            .fails()
+            .code_is(1)
+            .stderr_contains("strings for `y' command are different lengths");
+    }
+}
+
+/// `\<` and `\>` match only at a word's start and end, in BREs and EREs alike. Verified
+/// against the oracle.
+#[test]
+fn word_start_and_end_match_in_basic_and_extended_regexes() {
+    for mode in [None, Some("-E")] {
+        for (input, script, expected) in [
+            ("xcat a cat\n", r"s/\<cat/X/g", "xcat a X\n"),
+            ("ab cd\n", r"s/\</X/g", "Xab Xcd\n"),
+            ("ab cd\n", r"s/\>/X/", "abX cd\n"),
+            ("xcat cat cats\n", r"s/\<cat\>/X/g", "xcat X cats\n"),
+        ] {
+            new_ucmd!()
+                .env("LC_ALL", "C.UTF-8")
+                .args(&mode.into_iter().chain([script]).collect::<Vec<_>>())
+                .pipe_in(input)
+                .succeeds()
+                .stdout_is(expected);
+        }
+    }
+    // In a BRE, a `*` after `\<` or `\>` has nothing to repeat and is a literal `*`.
+    for (script, expected) in [(r"s/\>*/X/", "fooXbar\n"), (r"s/\<*/X/", "foo*bar\n")] {
+        new_ucmd!()
+            .env("LC_ALL", "C.UTF-8")
+            .arg(script)
+            .pipe_in("foo*bar\n")
+            .succeeds()
+            .stdout_is(expected);
+    }
+}
+
+/// Under `-z`, `w`, `W` and the `s///w` flag end each record they write with NUL, for file,
+/// pipe and `-i` input. Verified against the oracle.
+#[test]
+#[cfg(unix)]
+fn null_data_write_commands_end_records_with_nul() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("o");
+    for (script, expected) in [("w", &b"a\0b\0"[..]), ("W", b"a\0b\0"), ("s/b/B/w", b"B\0")] {
+        new_ucmd!()
+            .arg("-z")
+            .arg("-n")
+            .arg(format!("{script} {}", out.display()))
+            .pipe_in(b"a\0b\0".to_vec())
+            .succeeds();
+        assert_eq!(std::fs::read(&out).unwrap(), expected, "{script}");
+    }
+    let f = dir.path().join("f");
+    std::fs::write(&f, b"a\0b\0").unwrap();
+    new_ucmd!()
+        .arg("-z")
+        .arg("-i")
+        .arg(format!("w {}", out.display()))
+        .arg(&f)
+        .succeeds();
+    assert_eq!(std::fs::read(&out).unwrap(), b"a\0b\0");
+    assert_eq!(std::fs::read(&f).unwrap(), b"a\0b\0");
+    new_ucmd!()
+        .arg("-n")
+        .arg(format!("w {}", out.display()))
+        .pipe_in("a\nb\n")
+        .succeeds();
+    assert_eq!(std::fs::read(&out).unwrap(), b"a\nb\n");
+}
+
+/// A `w` file line without a terminator gets one only before the file's next line, so only
+/// the file's last line can lack one, with or without `-s`, `-i` and `-z`. Verified against
+/// the oracle.
+#[test]
+#[cfg(unix)]
+fn write_file_defers_a_missing_terminator_to_its_next_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let nl = dir.path().join("nl");
+    let b = dir.path().join("b");
+    let out = dir.path().join("out");
+    for (args, expected) in [
+        (&["-n", "w"][..], &b"x\n4\n5\n"[..]),
+        (&["-n", "-s", "W"], b"x\n4\n5\n"),
+        (&["-i", "w"], b"x\n4\n5\n"),
+        (&["-n", "1w"], b"x"),
+        (&["-z", "-n", "w"], b"x\x004\n5\n"),
+    ] {
+        std::fs::write(&nl, b"x").unwrap();
+        std::fs::write(&b, b"4\n5\n").unwrap();
+        let (script, options) = args.split_last().unwrap();
+        new_ucmd!()
+            .args(options)
+            .arg(format!("{script} {}", out.display()))
+            .arg(&nl)
+            .arg(&b)
+            .succeeds();
+        assert_eq!(std::fs::read(&out).unwrap(), expected, "{args:?}");
+    }
+}
+
+/// Under `-i`, `w /dev/stdout`, `W /dev/stdout` and the `s///w /dev/stdout` flag write to the
+/// real standard output, not to the edited file. A missing terminator is written only before
+/// the next standard output line. Verified against the oracle.
+#[test]
+#[cfg(unix)]
+fn in_place_write_to_dev_stdout_goes_to_standard_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a");
+    let nl = dir.path().join("nl");
+    for (script, stdout, edited) in [
+        ("w /dev/stdout", &b"1\n2\n3\n"[..], &b"1\n2\n3\n"[..]),
+        ("s/2/X/w /dev/stdout", b"X\n", b"1\nX\n3\n"),
+        ("N;W /dev/stdout", b"1\n", b"1\n2\n3\n"),
+    ] {
+        std::fs::write(&a, b"1\n2\n3\n").unwrap();
+        new_ucmd!()
+            .args(&["-i", "-e", "1w /dev/stdout", "-e", script])
+            .arg(&a)
+            .succeeds()
+            .stdout_is_bytes([&b"1\n"[..], stdout].concat());
+        assert_eq!(std::fs::read(&a).unwrap(), edited, "{script}");
+    }
+    std::fs::write(&a, b"1\n2\n3\n").unwrap();
+    std::fs::write(&nl, b"x").unwrap();
+    new_ucmd!()
+        .args(&["-n", "-i", "w /dev/stdout"])
+        .arg(&nl)
+        .arg(&a)
+        .succeeds()
+        .stdout_is_bytes(b"x\n1\n2\n3\n");
+    std::fs::write(&nl, b"x").unwrap();
+    new_ucmd!()
+        .args(&["-i", "w /dev/stdout"])
+        .arg(&nl)
+        .succeeds()
+        .stdout_is_bytes(b"x");
+    assert_eq!(std::fs::read(&nl).unwrap(), b"x");
+}
+
+/// `-z` reads NUL-terminated records from files and pipes, with `-s` and `-i` too; a newline
+/// inside a record is ordinary data. Verified against the oracle.
+#[test]
+#[cfg(unix)]
+fn null_data_splits_file_and_pipe_input_at_nul() {
+    let dir = tempfile::tempdir().unwrap();
+    let (f, g) = (dir.path().join("f"), dir.path().join("g"));
+    std::fs::write(&f, b"a\0b\nc\0d").unwrap();
+    std::fs::write(&g, b"e\0f\0").unwrap();
+    new_ucmd!()
+        .args(&["-z", "s/^/X/"])
+        .arg(&f)
+        .succeeds()
+        .stdout_is_bytes(b"Xa\0Xb\nc\0Xd");
+    new_ucmd!()
+        .args(&["-z", "s/^/X/"])
+        .pipe_in(b"a\0b\nc\0d".to_vec())
+        .succeeds()
+        .stdout_is_bytes(b"Xa\0Xb\nc\0Xd");
+    new_ucmd!()
+        .args(&["-z", "-s", "1d"])
+        .arg(&f)
+        .arg(&g)
+        .succeeds()
+        .stdout_is_bytes(b"b\nc\0d\0f\0");
+    new_ucmd!()
+        .args(&["-z", "-i", "1d"])
+        .arg(&f)
+        .arg(&g)
+        .succeeds()
+        .no_stdout();
+    assert_eq!(std::fs::read(&f).unwrap(), b"b\nc\0d");
+    assert_eq!(std::fs::read(&g).unwrap(), b"f\0");
+    std::fs::write(&f, b"a\nb\n").unwrap();
+    new_ucmd!()
+        .arg("s/^/X/")
+        .arg(&f)
+        .succeeds()
+        .stdout_is("Xa\nXb\n");
+}
+
+/// Output keeps a missing terminator on the last input line when `n` quits there or `N` finds
+/// no next line, also after `D` restarts the cycle, with or without `-z`. `q` still adds one.
+/// Verified against the oracle.
+#[test]
+fn unterminated_last_line_stays_unterminated_after_n_and_d() {
+    for (script, input, expected) in [
+        ("n", "a\nb\nc", "a\nb\nc"),
+        ("n;d", "a\nb\nc", "a\nc"),
+        ("n;p", "a", "a"),
+        ("N;D", "a\nb", "b"),
+        ("N;P;D", "a\nb\nc", "a\nb\nc"),
+        ("N;N;D", "a\nb\nc", "b\nc"),
+        ("N;D", "a\nb\n", "b\n"),
+        ("q", "a", "a\n"),
+    ] {
+        new_ucmd!()
+            .arg(script)
+            .pipe_in(input)
+            .succeeds()
+            .stdout_is(expected);
+        new_ucmd!()
+            .args(&["-z", script])
+            .pipe_in(input.replace('\n', "\0"))
+            .succeeds()
+            .stdout_is(expected.replace('\n', "\0"));
+    }
+}
+
+/// `l` shows a newline inside the pattern space as `\n`, with or without `-z`, and counts it
+/// toward the line width. Verified against the oracle.
+#[test]
+fn list_writes_embedded_newline_as_escape() {
+    new_ucmd!()
+        .args(&["-n", "N;l"])
+        .pipe_in("a\nb")
+        .succeeds()
+        .stdout_is("a\\nb$\n");
+    new_ucmd!()
+        .args(&["-n", "N;l 4"])
+        .pipe_in("ab\ncd\n")
+        .succeeds()
+        .stdout_is("ab\\\n\\nc\\\nd$\n");
+    new_ucmd!()
+        .args(&["-z", "-n", "N;l"])
+        .pipe_in(b"a\nb\0c\0".to_vec())
+        .succeeds()
+        .stdout_is_bytes(b"a\\nb\\000c$\0");
+}
+
+/// With `-s` or `-i`, an `n` or `N` at a file's last line ends there: under `-n` the next
+/// file starts its own script from the top. Verified against the oracle.
+#[test]
+#[cfg(unix)]
+fn next_line_continuation_stops_at_separate_file_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let (f1, f2) = (dir.path().join("f1"), dir.path().join("f2"));
+    for (script, expected) in [("n;p", "c\n"), ("N;p", "b\nc\n")] {
+        std::fs::write(&f1, b"a\n").unwrap();
+        std::fs::write(&f2, b"b\nc\n").unwrap();
+        new_ucmd!()
+            .args(&["-s", "-n", script])
+            .arg(&f1)
+            .arg(&f2)
+            .succeeds()
+            .stdout_is(expected);
+        new_ucmd!()
+            .args(&["-i", "-n", script])
+            .arg(&f1)
+            .arg(&f2)
+            .succeeds()
+            .no_stdout();
+        assert_eq!(std::fs::read(&f1).unwrap(), b"");
+        assert_eq!(std::fs::read_to_string(&f2).unwrap(), expected);
+    }
+}
+
+/// A raw script byte that forms no UTF-8 character is a `y` character of its own in UTF-8
+/// mode, as with its escape. Verified against the oracle.
+#[test]
+fn trans_raw_invalid_script_byte_maps_that_byte_in_c_utf8_locale() {
     let mut script = NamedTempFile::new().expect("create temporary sed script");
     script
         .write_all(b"y/\xE9/Z/")
@@ -1389,8 +1889,9 @@ fn trans_raw_invalid_script_byte_rejected_in_c_utf8_locale() {
     new_ucmd!()
         .env("LC_ALL", "C.UTF-8")
         .args(&["-f", script_path])
-        .fails()
-        .stderr_contains("invalid UTF-8 in transliteration string");
+        .pipe_in(b"a\xe9b\xc3\xa9\n".to_vec())
+        .succeeds()
+        .stdout_is_bytes(b"aZb\xc3\xa9\n");
 }
 
 #[test]
@@ -1429,6 +1930,207 @@ fn pattern_clear_with_z_is_non_posix() {
         .stderr_is("sed: -e expression #1, char 1: unknown command: `z'\n");
 }
 check_output!(trans_newline, ["-e", r"1N;2y/\n/X/", LINES1]);
+
+////////////////////////////////////////////////////////////
+// Rich diagnostics, drawn for a terminal and controlled by UUTILS_DIAG
+#[test]
+fn diagnostics_stay_out_of_the_way_of_scripts() {
+    // stderr is not a terminal here, so only the plain message is printed.
+    for value in [None, Some(""), Some("never")] {
+        let mut command = new_ucmd!();
+        if let Some(value) = value {
+            command.env("UUTILS_DIAG", value);
+        }
+        command
+            .args(&["--posix", "z"])
+            .fails()
+            .code_is(1)
+            .stderr_is("sed: -e expression #1, char 1: unknown command: `z'\n");
+    }
+}
+
+#[test]
+fn diagnostics_underline_the_offending_character() {
+    new_ucmd!()
+        .env("UUTILS_DIAG", "always")
+        .args(&["s/a/b/q"])
+        .fails()
+        .code_is(1)
+        .stderr_is(concat!(
+            "sed: -e expression #1, char 7: unknown option to `s'\n",
+            "   ╭─[ <script argument 1>:1:7 ]\n",
+            "   │\n",
+            " 1 │ s/a/b/q\n",
+            "   │       ─\n",
+            "───╯\n",
+        ));
+}
+
+#[test]
+fn diagnostics_point_at_the_last_character_at_end_of_line() {
+    // As in the message, GNU's column at end of line is the last character.
+    new_ucmd!()
+        .env("UUTILS_DIAG", "always")
+        .args(&["/adrift"])
+        .fails()
+        .code_is(1)
+        .stderr_is(concat!(
+            "sed: -e expression #1, char 7: unterminated address regex\n",
+            "   ╭─[ <script argument 1>:1:7 ]\n",
+            "   │\n",
+            " 1 │ /adrift\n",
+            "   │       ─\n",
+            "───╯\n",
+        ));
+}
+
+#[test]
+fn diagnostics_point_at_a_multibyte_last_character_at_end_of_line() {
+    // GNU's column names the last byte of `日`; the underline covers the whole character.
+    new_ucmd!()
+        .env("UUTILS_DIAG", "always")
+        .args(&["/日"])
+        .fails()
+        .code_is(1)
+        .stderr_is(concat!(
+            "sed: -e expression #1, char 4: unterminated address regex\n",
+            "   ╭─[ <script argument 1>:1:4 ]\n",
+            "   │\n",
+            " 1 │ /日\n",
+            "   │  ──\n",
+            "───╯\n",
+        ));
+}
+
+#[test]
+fn diagnostics_count_columns_in_bytes_like_the_message() {
+    // `é` is two bytes: the header must use byte column 8, not 7.
+    new_ucmd!()
+        .env("UUTILS_DIAG", "always")
+        .args(&["s/é/e/z"])
+        .fails()
+        .code_is(1)
+        .stderr_is(concat!(
+            "sed: -e expression #1, char 8: unknown option to `s'\n",
+            "   ╭─[ <script argument 1>:1:8 ]\n",
+            "   │\n",
+            " 1 │ s/é/e/z\n",
+            "   │       ─\n",
+            "───╯\n",
+        ));
+}
+
+#[test]
+fn diagnostics_reach_errors_raised_after_the_line_was_read() {
+    // A reference beyond the reused regex's groups is found when the command
+    // runs; the gutter shows line 2.
+    new_ucmd!()
+        .env("UUTILS_DIAG", "always")
+        .args(&["-e", "p\n/a/s//\\1/"])
+        .pipe_in("ab\n")
+        .fails()
+        .code_is(2)
+        .stderr_contains(concat!(
+            "   ╭─[ <script argument 1>:2:1 ]\n",
+            "   │\n",
+            " 2 │ /a/s//\\1/\n",
+            "   │ ─\n",
+            "───╯\n",
+        ));
+}
+
+#[test]
+fn diagnostics_line_up_under_wide_characters() {
+    // `日本` takes four columns: the underline must sit under `q`.
+    new_ucmd!()
+        .env("UUTILS_DIAG", "always")
+        .args(&["s/日本/x/q"])
+        .fails()
+        .code_is(1)
+        .stderr_is(concat!(
+            "sed: -e expression #1, char 12: unknown option to `s'\n",
+            "   ╭─[ <script argument 1>:1:12 ]\n",
+            "   │\n",
+            " 1 │ s/日本/x/q\n",
+            "   │          ─\n",
+            "───╯\n",
+        ));
+}
+
+#[test]
+fn diagnostics_underline_a_wide_character_across_its_columns() {
+    new_ucmd!()
+        .env("UUTILS_DIAG", "always")
+        .args(&["p日"])
+        .fails()
+        .code_is(1)
+        .stderr_is(concat!(
+            "sed: -e expression #1, char 2: extra characters after command\n",
+            "   ╭─[ <script argument 1>:1:2 ]\n",
+            "   │\n",
+            " 1 │ p日\n",
+            "   │  ──\n",
+            "───╯\n",
+        ));
+}
+
+#[test]
+fn diagnostics_keep_tabs_and_widen_the_gutter() {
+    // Line 10 starts with a tab, kept in the indent so the underline lines up.
+    new_ucmd!()
+        .env("UUTILS_DIAG", "always")
+        .args(&[format!("{}\tpz", "p\n".repeat(9))])
+        .fails()
+        .code_is(1)
+        .stderr_contains(concat!(
+            "    ╭─[ <script argument 1>:10:3 ]\n",
+            "    │\n",
+            " 10 │ \tpz\n",
+            "    │ \t ─\n",
+            "────╯\n",
+        ));
+}
+
+// The command-specific wording replaces the generic message only, even when the script's
+// file name holds that message and a newline.
+#[test]
+#[cfg(unix)]
+fn unterminated_wording_leaves_the_script_file_name_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("unterminated regular expression\nx.sed");
+    std::fs::write(&script, "y/a").unwrap();
+    for mode in ["never", "always"] {
+        new_ucmd!()
+            .env("UUTILS_DIAG", mode)
+            .arg("-f")
+            .arg(&script)
+            .fails()
+            .code_is(1)
+            .stderr_contains(format!(
+                "sed: {}:1:3: error: unterminated `y' command\n",
+                script.display()
+            ));
+    }
+}
+
+#[test]
+fn diagnostics_skip_scripts_that_are_not_utf8() {
+    // A line that is not valid UTF-8 cannot be quoted: only the message.
+    let mut script = NamedTempFile::new().expect("create temporary sed script");
+    script
+        .write_all(b"s/\xff/x/q\n")
+        .expect("write temporary sed script");
+    let script_path = script.path().to_str().expect("temporary path is UTF-8");
+
+    new_ucmd!()
+        .env("UUTILS_DIAG", "always")
+        .args(&["-f", script_path])
+        .fails()
+        .code_is(1)
+        .stderr_is(format!(
+            "sed: {script_path}:1:7: error: unknown option to `s'\n"
+        ));
+}
 
 ////////////////////////////////////////////////////////////
 // Pattern space manipulation: D, d, H, h, N, n, P, p, q, x
@@ -1519,7 +2221,7 @@ fn test_uppercase_delete_prevents_automatic_printing() {
         .args(&["-e", "N", "-e", "D"])
         .pipe_in("line1\nline2\nline3")
         .succeeds()
-        .stdout_is("line3\n");
+        .stdout_is("line3");
 }
 
 ////////////////////////////////////////////////////////////
@@ -2109,6 +2811,94 @@ fn write_first_line_with_w_command_is_non_posix() {
         .stderr_is("sed: -e expression #1, char 1: unknown command: `W'\n");
 }
 
+#[test]
+fn sandbox_rejects_read_one_line_command() {
+    new_ucmd!()
+        .args(&["--sandbox", "R /tmp/out", LINES1])
+        .fails()
+        .stderr_contains("e/r/w commands disabled in sandbox mode");
+}
+
+#[test]
+fn read_one_line_with_r_command_is_non_posix() {
+    new_ucmd!()
+        .args(&["--posix", "R /tmp/out"])
+        .fails()
+        .code_is(1)
+        .stderr_is("sed: -e expression #1, char 1: unknown command: `R'\n");
+}
+
+#[test]
+fn read_one_line_appends_even_with_suppressed_autoprint() -> std::io::Result<()> {
+    let temp = NamedTempFile::new()?;
+    fs::write(temp.path(), "x1\nx2\n")?;
+    let cmd = format!("R {}", temp.path().display());
+
+    // `-n` suppresses the pattern space auto-print, but `R` still queues the
+    // file's lines to the output stream (like `a`/`r`).
+    new_ucmd!()
+        .args(&["-n", "-e", &cmd])
+        .pipe_in("a\nb\n")
+        .succeeds()
+        .stdout_is("x1\nx2\n");
+
+    Ok(())
+}
+
+#[test]
+fn read_one_line_preserves_last_line_without_newline() -> std::io::Result<()> {
+    let temp = NamedTempFile::new()?;
+    // Final line has no trailing newline.
+    fs::write(temp.path(), "N1\nN2")?;
+    let cmd = format!("R {}", temp.path().display());
+
+    // The unterminated last line is emitted verbatim, with no newline added.
+    new_ucmd!()
+        .args(&["-e", &cmd])
+        .pipe_in("a\nb\n")
+        .succeeds()
+        .stdout_is("a\nN1\nb\nN2");
+
+    Ok(())
+}
+
+#[test]
+fn read_one_line_honors_address_and_advances_only_when_run() -> std::io::Result<()> {
+    let temp = NamedTempFile::new()?;
+    fs::write(temp.path(), "f1\nf2\nf3\n")?;
+    let cmd = format!("2R {}", temp.path().display());
+
+    // `R` runs only on the matched cycle, so the cursor advances only then:
+    // line 2 pulls the file's first line, other cycles read nothing.
+    new_ucmd!()
+        .args(&["-e", &cmd])
+        .pipe_in("a\nb\nc\n")
+        .succeeds()
+        .stdout_is("a\nb\nf1\nc\n");
+
+    Ok(())
+}
+
+#[test]
+fn read_one_line_distinct_files_have_independent_cursors() -> std::io::Result<()> {
+    let f1 = NamedTempFile::new()?;
+    let f2 = NamedTempFile::new()?;
+    fs::write(f1.path(), "f1\nf2\nf3\n")?;
+    fs::write(f2.path(), "x1\nx2\n")?;
+    let r1 = format!("R {}", f1.path().display());
+    let r2 = format!("R {}", f2.path().display());
+
+    // Each `R` reads from its own file and advances its own cursor; the
+    // shorter file simply runs out first.
+    new_ucmd!()
+        .args(&["-e", &r1, "-e", &r2])
+        .pipe_in("a\nb\nc\n")
+        .succeeds()
+        .stdout_is("a\nf1\nx1\nb\nf2\nx2\nc\nf3\n");
+
+    Ok(())
+}
+
 ////////////////////////////////////////////////////////////
 // =, l, F commands
 check_output!(number_continuous, ["/l2_/=", LINES1, LINES2]);
@@ -2241,6 +3031,125 @@ fn in_place_edit_continues_past_an_unreadable_file() -> std::io::Result<()> {
     Ok(())
 }
 
+/// Without `-s`, the last line is the last line of the last operand that has one: empty and
+/// unreadable operands after it do not hide it, and an unreadable one is still reported once.
+/// Verified against the oracle.
+#[test]
+#[cfg(unix)]
+fn last_line_looks_past_empty_and_unreadable_operands() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a");
+    let empty = dir.path().join("empty");
+    let nope = dir.path().join("nope");
+    std::fs::write(&a, b"1\n2\n3\n").unwrap();
+    std::fs::write(&empty, b"").unwrap();
+    for (script, expected) in [
+        ("N", "1\n2\n3\n"),
+        ("$d", "1\n2\n"),
+        ("$!N;s/\\n/+/", "1+2\n3\n"),
+    ] {
+        let result = new_ucmd!().arg(script).arg(&a).arg(&nope).fails();
+        result.code_is(2);
+        result.stdout_is(expected);
+        result.stderr_is(format!(
+            "sed: can't read {}: No such file or directory\n",
+            nope.display()
+        ));
+    }
+    new_ucmd!()
+        .args(&["-n", "$p"])
+        .arg(&a)
+        .arg(&empty)
+        .arg(&empty)
+        .succeeds()
+        .stdout_is("3\n");
+    new_ucmd!()
+        .args(&["$a X"])
+        .arg(&a)
+        .arg(&empty)
+        .succeeds()
+        .stdout_is("1\n2\n3\nX\n");
+    let result = new_ucmd!()
+        .args(&["-n", "$="])
+        .arg(&a)
+        .arg(&nope)
+        .arg(&empty)
+        .fails();
+    result.code_is(2);
+    result.stdout_is("3\n");
+}
+
+/// Looking for the last line keeps no empty operand open, so more empty operands than the
+/// descriptor limit allows still let a later operand's last line be found. Verified against
+/// the oracle with `ulimit -n 32`.
+#[test]
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn last_line_looks_past_more_empty_operands_than_open_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("first");
+    let last = dir.path().join("last");
+    std::fs::write(&first, b"1\n2\n").unwrap();
+    std::fs::write(&last, b"x\ny\n").unwrap();
+    let empties: Vec<_> = (0..60)
+        .map(|i| {
+            let path = dir.path().join(format!("e{i}"));
+            std::fs::write(&path, b"").unwrap();
+            path
+        })
+        .collect();
+    new_ucmd!()
+        .limit(rlimit::Resource::NOFILE, 32, 32)
+        .args(&["-n", "$p"])
+        .arg(&first)
+        .args(&empties)
+        .arg(&last)
+        .succeeds()
+        .no_stderr()
+        .stdout_is("y\n");
+}
+
+// `sed -i SCRIPT FILE`: the argument after `-i` is the script, not a suffix.
+#[test]
+fn in_place_edit_script_after_bare_i() -> std::io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("input");
+
+    std::fs::write(&path, "hello, world\n")?;
+
+    new_ucmd!()
+        .args(&["-i", "s/world/universe/", path.to_str().unwrap()])
+        .succeeds();
+
+    let actual = std::fs::read_to_string(&path)?;
+    assert_eq!(actual, "hello, universe\n");
+    Ok(())
+}
+
+// As in GNU sed, BSD's detached suffix is a script or an input file.
+#[test]
+fn in_place_edit_detached_suffix_is_not_suffix() -> std::io::Result<()> {
+    let script = "s/world/universe/";
+    let cases: &[(&[&str], &str)] = &[
+        (&["-i", "", "-e", script], ""),
+        (&["-i", ".bak", "-e", script], ".bak"),
+        // The empty argument is the script, and the script is an input file.
+        (&["-i", "", script], "s/world/universe/"),
+    ];
+    for (args, missing) in cases {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("input");
+        std::fs::write(&path, "hello, world\n")?;
+
+        new_ucmd!()
+            .args(args)
+            .arg(&path)
+            .fails()
+            .code_is(2)
+            .stderr_contains(format!("can't read {missing}: "));
+    }
+    Ok(())
+}
+
 #[test]
 fn in_place_edit_backup() -> std::io::Result<()> {
     let dir = tempfile::tempdir()?;
@@ -2264,6 +3173,51 @@ fn in_place_edit_backup() -> std::io::Result<()> {
     let backup = std::fs::read_to_string(&backup_path)?;
     assert_eq!(backup, "hello, world\n");
 
+    Ok(())
+}
+
+#[test]
+fn in_place_edit_backup_forms() -> std::io::Result<()> {
+    for (arg, expected) in [
+        ("-i.bak", "hello, universe\nhello, universe\n"),
+        ("--in-place=.bak", "hello, universe\nhello, universe\n"),
+        ("-ni.bak", "hello, universe\n"),
+    ] {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("input");
+        std::fs::write(&path, "hello, world\n")?;
+
+        new_ucmd!()
+            .args(&[arg, "s/world/universe/p", path.to_str().unwrap()])
+            .succeeds();
+
+        assert_eq!(std::fs::read_to_string(&path)?, expected, "{arg}");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("input.bak"))?,
+            "hello, world\n",
+            "{arg}"
+        );
+    }
+    Ok(())
+}
+
+// As in GNU sed, the value of `-f` is not taken as `-i`.
+#[test]
+fn script_file_named_like_in_place_option() -> std::io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    std::fs::write(dir.path().join("-ifoo.sed"), "s/world/universe/\n")?;
+    std::fs::write(dir.path().join("input"), "hello, world\n")?;
+
+    new_ucmd!()
+        .current_dir(dir.path())
+        .args(&["-f", "-ifoo.sed", "input"])
+        .succeeds()
+        .stdout_is("hello, universe\n");
+
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("input"))?,
+        "hello, world\n"
+    );
     Ok(())
 }
 
@@ -2401,6 +3355,140 @@ fn in_place_edit_symlink_replaced_with_backup() -> Result<(), Box<dyn std::error
     Ok(())
 }
 
+// -i implies -s: each file is edited as a separate stream.
+
+/// Create two input files in a fresh temporary directory.
+/// The returned directory must be kept alive for the paths to stay valid.
+fn two_inputs(
+    first: &str,
+    second: &str,
+) -> std::io::Result<(tempfile::TempDir, std::path::PathBuf, std::path::PathBuf)> {
+    let dir = tempfile::tempdir()?;
+    let path1 = dir.path().join("input1");
+    let path2 = dir.path().join("input2");
+    std::fs::write(&path1, first)?;
+    std::fs::write(&path2, second)?;
+    Ok((dir, path1, path2))
+}
+
+#[test]
+fn in_place_edit_separate() -> std::io::Result<()> {
+    let a = "a1\na2\na3\n";
+    let b = "b1\nb2\nb3\n";
+
+    // Arguments, the two inputs, and the two expected results.
+    let cases: &[(&[&str], &str, &str, &str, &str)] = &[
+        // $ is the last line of each file, and line numbers restart.
+        (&["-i", "-e", "$d"], a, b, "a1\na2\n", "b1\nb2\n"),
+        (&["-i", "-e", "1d"], a, b, "a2\na3\n", "b2\nb3\n"),
+        (
+            &["-i", "-e", "="],
+            a,
+            b,
+            "1\na1\n2\na2\n3\na3\n",
+            "1\nb1\n2\nb2\n3\nb3\n",
+        ),
+        // A range left open at the end of a file does not continue into the next.
+        (&["-i", "-e", "/a3/,/b2/d"], a, b, "a1\na2\n", b),
+        // N does not join the last line of one file with the first of the next.
+        (
+            &["-i", "-e", r"N;s/\n/+/"],
+            a,
+            b,
+            "a1+a2\na3\n",
+            "b1+b2\nb3\n",
+        ),
+        // Lines collected in the hold space stay in their own file.
+        (
+            &["-i", "-e", r"H;$!d;x;s/\n/,/g"],
+            a,
+            b,
+            ",a1,a2,a3\n",
+            ",b1,b2,b3\n",
+        ),
+        // Q on the last line of the first file: the second one is never opened.
+        (&["-i", "-e", "$Q"], a, b, "a1\na2\n", b),
+        // q still quits for good, leaving the second file alone.
+        (&["-i", "-e", "2q"], a, b, "a1\na2\n", b),
+        // With -n the pending N is dropped rather than carried into the next file.
+        (
+            &["-n", "-i", "-e", r"N;s/\n/+/;p"],
+            a,
+            b,
+            "a1+a2\n",
+            "b1+b2\n",
+        ),
+        (&["-n", "-i", "-e", "N;p"], "a1\n", b, "", "b1\nb2\n"),
+    ];
+
+    for (args, first, second, expected1, expected2) in cases {
+        let (_dir, path1, path2) = two_inputs(first, second)?;
+        let mut argv = args.to_vec();
+        argv.push(path1.to_str().unwrap());
+        argv.push(path2.to_str().unwrap());
+
+        new_ucmd!().args(&argv).succeeds();
+
+        assert_eq!(
+            std::fs::read_to_string(&path1)?,
+            *expected1,
+            "first file, {args:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path2)?,
+            *expected2,
+            "second file, {args:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn in_place_edit_separate_backup() -> std::io::Result<()> {
+    let (dir, path1, path2) = two_inputs("a1\na2\na3\n", "b1\nb2\nb3\n")?;
+
+    new_ucmd!()
+        .args(&[
+            "-i.bak",
+            "-e",
+            "$d",
+            path1.to_str().unwrap(),
+            path2.to_str().unwrap(),
+        ])
+        .succeeds();
+
+    assert_eq!(std::fs::read_to_string(&path1)?, "a1\na2\n");
+    assert_eq!(std::fs::read_to_string(&path2)?, "b1\nb2\n");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("input1.bak"))?,
+        "a1\na2\na3\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("input2.bak"))?,
+        "b1\nb2\nb3\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn join_lines_quiet_separate() -> std::io::Result<()> {
+    let (_dir, path1, path2) = two_inputs("a1\na2\na3\n", "b1\nb2\nb3\n")?;
+
+    // The same pending N, with -s instead of -i, writing to standard output.
+    new_ucmd!()
+        .args(&[
+            "-n",
+            "-s",
+            "-e",
+            r"N;s/\n/+/;p",
+            path1.to_str().unwrap(),
+            path2.to_str().unwrap(),
+        ])
+        .succeeds()
+        .stdout_is("a1+a2\nb1+b2\n");
+    Ok(())
+}
+
 ////////////////////////////////////////////////////////////
 // Large complex scripts
 
@@ -2499,6 +3587,36 @@ fn test_incomplete_test_command_posix() {
 }
 
 #[test]
+fn test_error_at_end_of_script_keeps_its_position() {
+    // The script is exhausted when the error is found: report its last line,
+    // as GNU sed does ("-e expression #1").
+    new_ucmd!()
+        .args(&["s/a/b\\"])
+        .fails()
+        .code_is(1)
+        .stderr_is("sed: -e expression #1, char 6: unterminated `s' command\n");
+}
+
+#[test]
+fn test_error_at_end_of_script_file_keeps_its_position() {
+    // The replacement on the last line of a script file runs past its end:
+    // report that file and line.
+    let mut script = NamedTempFile::new().expect("create temporary sed script");
+    script
+        .write_all(b"p\n$!d\ns/one/two\\")
+        .expect("write temporary sed script");
+    let script_path = script.path().to_str().expect("temporary path is UTF-8");
+
+    new_ucmd!()
+        .args(&["-f", script_path])
+        .fails()
+        .code_is(1)
+        .stderr_is(format!(
+            "sed: {script_path}:3:10: error: unterminated `s' command\n"
+        ));
+}
+
+#[test]
 fn test_empty_text_commands_fail() {
     for command in ["a", "c", "i"] {
         new_ucmd!()
@@ -2583,6 +3701,73 @@ fn test_step_end_non_posix() {
         .fails()
         .code_is(1)
         .stderr_is("sed: -e expression #1, char 4: ~step is invalid in POSIX mode\n");
+}
+
+#[test]
+fn test_step_without_number_is_zero() {
+    // `N~` and `N,~` select line N alone, like a step of 0.
+    for script in ["3~=", "3,~=", "3,~0="] {
+        new_ucmd!()
+            .args(&["-n", script])
+            .pipe_in("q\nr\ns\nt\n")
+            .succeeds()
+            .stdout_is("3\n");
+    }
+}
+
+#[test]
+fn test_step_match_zero_closes_range() {
+    // `3~0` selects line 3 alone, so `c` prints its text there.
+    new_ucmd!()
+        .args(&["3~0c\\X"])
+        .pipe_in("1\n2\n3\n4\n5\n")
+        .succeeds()
+        .stdout_is("1\n2\nX\n4\n5\n");
+}
+
+#[test]
+fn test_step_non_numeric() {
+    for (script, column) in [("1~/x/p", 6), ("1,~/x/p", 7)] {
+        new_ucmd!()
+            .args(&[script])
+            .fails()
+            .code_is(1)
+            .stderr_is(format!(
+                "sed: -e expression #1, char {column}: ~step can only be specified through numeric values\n"
+            ));
+    }
+}
+
+#[test]
+fn test_step_without_number_at_end_of_line() {
+    new_ucmd!()
+        .args(&["7~"])
+        .fails()
+        .code_is(1)
+        .stderr_is("sed: -e expression #1, char 2: missing command\n");
+}
+
+#[test]
+fn test_addr0_step_zero() {
+    // A missing ~step counts as 0, so `0~` is address-0 misuse like `0~0`.
+    new_ucmd!()
+        .args(&["0~p"])
+        .fails()
+        .code_is(1)
+        .stderr_is("sed: -e expression #1, char 3: invalid usage of line address 0\n");
+}
+
+#[test]
+fn test_comma_without_second_address() {
+    for (script, column) in [("5,", 2), ("5,=", 3), ("5, x", 4)] {
+        new_ucmd!()
+            .args(&[script])
+            .fails()
+            .code_is(1)
+            .stderr_is(format!(
+                "sed: -e expression #1, char {column}: unexpected `,'\n"
+            ));
+    }
 }
 
 // The following test diverse ways in which regexes are matched.
@@ -2910,6 +4095,31 @@ fn test_l_command_honors_dash_l() {
         .stdout_is("abcdefghi\\\nj$\n");
 }
 
+/// A line length of 0, from `l 0` or `-l 0`, means no wrapping; a length of 1 folds before
+/// every character. Verified against the oracle.
+#[test]
+fn test_l_command_length_zero_does_not_wrap() {
+    let long = "a".repeat(100);
+    for args in [
+        &["-n", "-l", "0", "l"][..],
+        &["-n", "l 0"],
+        &["-n", "-l", "1", "l 0"],
+    ] {
+        new_ucmd!()
+            .args(args)
+            .pipe_in(format!("{long}\n"))
+            .succeeds()
+            .stdout_is(format!("{long}$\n"));
+    }
+    for args in [&["-n", "-l", "1", "l"][..], &["-n", "-l", "0", "l 1"]] {
+        new_ucmd!()
+            .args(args)
+            .pipe_in("abc\n")
+            .succeeds()
+            .stdout_is("\\\na\\\nb\\\nc$\n");
+    }
+}
+
 // FA-077: `--posix` disables the GNU BRE/ERE extensions `\+`, `\?` and `\|`, so they
 // match as literal characters instead of one-or-more/zero-or-one/alternation.
 #[test]
@@ -2971,6 +4181,52 @@ fn test_pathologically_nested_blocks_are_a_compile_error_not_a_crash() {
         .stderr_contains("nested too deeply");
 }
 
+/// An `r` after a line without a terminator first writes the terminator, even when the file
+/// is missing or empty. Verified against the oracle.
+#[test]
+#[cfg(unix)]
+fn test_r_writes_a_missing_terminator_before_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let t2 = dir.path().join("t2");
+    let empty = dir.path().join("empty");
+    std::fs::write(&t2, b"p\nq\n").unwrap();
+    std::fs::write(&empty, b"").unwrap();
+    let nope = dir.path().join("nope");
+    for (args, input, expected) in [
+        (
+            vec!["-e".into(), format!("n;r {}", t2.display())],
+            &b"x\ny"[..],
+            &b"x\ny\np\nq\n"[..],
+        ),
+        (
+            vec!["-e".into(), format!("$r {}", nope.display())],
+            b"x\ny",
+            b"x\ny\n",
+        ),
+        (
+            vec!["-e".into(), format!("$r {}", empty.display())],
+            b"x\ny",
+            b"x\ny\n",
+        ),
+        (
+            vec!["-n".into(), format!("$p;$r {}", t2.display())],
+            b"x\ny",
+            b"y\np\nq\n",
+        ),
+        (
+            vec!["-z".into(), format!("$r {}", t2.display())],
+            b"a\0b",
+            b"a\0b\0p\nq\n",
+        ),
+    ] {
+        new_ucmd!()
+            .args(&args)
+            .pipe_in(input.to_vec())
+            .succeeds()
+            .stdout_is_bytes(expected);
+    }
+}
+
 // FA-076: GNU's `R` command queues one line from a file per invocation (unlike `r`,
 // which queues the whole file), and a missing file behaves as empty, not an error.
 #[test]
@@ -2995,4 +4251,67 @@ fn test_r_capital_missing_file_is_silently_empty() {
         .pipe_in("a\nb\n")
         .succeeds()
         .stdout_is("a\nb\n");
+}
+
+/// All `R` commands that name the same file share one reader of it. A last line without a
+/// terminator is appended as it is, and the next output follows it directly. Under `-z`, `R`
+/// reads NUL-terminated records. Verified against the oracle.
+#[test]
+#[cfg(unix)]
+fn test_r_capital_shares_one_reader_per_file_and_appends_lines_as_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = dir.path().join("r");
+    let ru = dir.path().join("ru");
+    let rz = dir.path().join("rz");
+    std::fs::write(&r, b"r1\nr2\n").unwrap();
+    std::fs::write(&ru, b"r1\nr2").unwrap();
+    std::fs::write(&rz, b"r1\0r2\0").unwrap();
+    let r_cmd = format!("R {}", r.display());
+    new_ucmd!()
+        .args(&["-e", &r_cmd, "-e", &r_cmd])
+        .pipe_in("a\nb\n")
+        .succeeds()
+        .stdout_is("a\nr1\nr2\nb\n");
+    new_ucmd!()
+        .arg(format!("R {}", ru.display()))
+        .pipe_in("a\nb\nc\n")
+        .succeeds()
+        .stdout_is("a\nr1\nb\nr2c\n");
+    new_ucmd!()
+        .args(&["-z", &format!("R {}", rz.display())])
+        .pipe_in(b"a\0b\0c\0".to_vec())
+        .succeeds()
+        .stdout_is_bytes(b"a\0r1\0b\0r2\0c\0");
+    new_ucmd!()
+        .args(&["-z", &r_cmd])
+        .pipe_in(b"a\0b\0".to_vec())
+        .succeeds()
+        .stdout_is_bytes(b"a\0r1\nr2\nb\0");
+}
+
+/// With `-s` or `-i`, `R` reads its file from the start again for each input file, as it
+/// was when sed opened it. Verified against the oracle.
+#[test]
+#[cfg(unix)]
+fn test_r_capital_restarts_for_each_separate_input_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = dir.path().join("r");
+    let f1 = dir.path().join("f1");
+    let f2 = dir.path().join("f2");
+    std::fs::write(&r, b"r1\nr2\n").unwrap();
+    std::fs::write(&f1, b"a\nb\nc\n").unwrap();
+    std::fs::write(&f2, b"p\nq\n").unwrap();
+    new_ucmd!()
+        .args(&["-s", &format!("R {}", r.display())])
+        .arg(&f1)
+        .arg(&f2)
+        .succeeds()
+        .stdout_is("a\nr1\nb\nr2\nc\np\nr1\nq\nr2\n");
+    new_ucmd!()
+        .args(&["-i", &format!("R {}", f1.display())])
+        .arg(&f1)
+        .arg(&f2)
+        .succeeds();
+    assert_eq!(std::fs::read(&f1).unwrap(), b"a\na\nb\nb\nc\nc\n");
+    assert_eq!(std::fs::read(&f2).unwrap(), b"p\na\nq\nb\n");
 }

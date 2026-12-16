@@ -494,58 +494,55 @@ fn compile_address_range(
             return compilation_error(lines, line, "~step is invalid in POSIX mode");
         }
 
-        // Look for second address.
-        if !line.eol() {
-            // Same as `is_address_char`, plus `+`: `compile_address` accepts a leading `+`
-            // for a *second* address (`/re/,+N`) that `is_address_char` doesn't need to know
-            // about, since a first address can't start with one.
-            if !is_address_char(line.current()) && line.current() != '+' {
-                // GNU's own wording, verified against the oracle (`1,d` -> "unexpected `,'",
-                // pointing at the separator that promised a second address, not whatever
-                // invalid character follows it) — this used to reach `compile_address`'s own
-                // catch-all `_ => panic!("invalid context address")` and crash instead.
-                return compilation_error(lines, line, format!("unexpected `{separator}'"));
-            }
-            let addr2 = compile_address(lines, line, context)?;
-            // Set step_n to the number specified in the (required numeric) address.
-            let step_n = if is_step_match || is_step_end {
-                match addr2 {
-                    Address::Line(n) => n,
-                    _ => {
-                        return compilation_error(
-                            lines,
-                            line,
-                            "~step can only be specified through numeric values",
-                        );
-                    }
-                }
-            } else {
-                0 // dummy, not used
-            };
-
-            // `0~N` for a real step `N` is a legitimate GNU extension (every Nth line, as if
-            // counting from a line 0), but `0~0` names no step at all and is address-0 misuse
-            // just like `0,/re/` under --posix — verified against the oracle: `0~0p` ->
-            // "invalid usage of line address 0" at char 4 (right after `0~0`), status 1, while
-            // `0~2p` runs and matches every even line as usual.
-            if is_line0
-                && (context.posix
-                    || (!matches!(addr2, Address::Re(_)) && !is_step_match)
-                    || (is_step_match && step_n == 0))
-            {
-                return compilation_error(lines, line, ERR_ADDRESS_0_USAGE);
-            }
-
-            // If needed, transform Address::Line into Address::Step*.
-            cmd.addr2 = if is_step_match {
-                Some(Address::StepMatch(step_n))
-            } else if is_step_end {
-                Some(Address::StepEnd(step_n))
-            } else {
-                Some(addr2)
-            };
-            n_addr += 1;
+        // Look for second address; a missing ~step counts as 0.
+        let has_addr2 = !line.eol() && (is_address_char(line.current()) || line.current() == '+');
+        if !(has_addr2 || is_step_match || is_step_end) {
+            // GNU's own wording, verified against the oracle (`1,d` -> "unexpected `,'").
+            return compilation_error(lines, line, format!("unexpected `{separator}'"));
         }
+        let addr2 = if has_addr2 {
+            compile_address(lines, line, context)?
+        } else {
+            Address::Line(0)
+        };
+        // Set step_n to the number specified in the (required numeric) address.
+        let step_n = if is_step_match || is_step_end {
+            match addr2 {
+                Address::Line(n) => n,
+                _ => {
+                    return compilation_error(
+                        lines,
+                        line,
+                        "~step can only be specified through numeric values",
+                    );
+                }
+            }
+        } else {
+            0 // dummy, not used
+        };
+
+        // `0~N` for a real step `N` is a legitimate GNU extension (every Nth line, as if
+        // counting from a line 0), but `0~0` names no step at all and is address-0 misuse
+        // just like `0,/re/` under --posix — verified against the oracle: `0~0p` ->
+        // "invalid usage of line address 0" at char 4 (right after `0~0`), status 1, while
+        // `0~2p` runs and matches every even line as usual.
+        if is_line0
+            && (context.posix
+                || (!matches!(addr2, Address::Re(_)) && !is_step_match)
+                || (is_step_match && step_n == 0))
+        {
+            return compilation_error(lines, line, ERR_ADDRESS_0_USAGE);
+        }
+
+        // If needed, transform Address::Line into Address::Step*.
+        cmd.addr2 = if is_step_match {
+            Some(Address::StepMatch(step_n))
+        } else if is_step_end {
+            Some(Address::StepEnd(step_n))
+        } else {
+            Some(addr2)
+        };
+        n_addr += 1;
     }
 
     // Zero-address read command check
@@ -618,6 +615,8 @@ fn compile_address(
                     context.character_mode,
                     context.posix,
                 ),
+                lines,
+                line,
                 "unterminated address regex",
             )?;
             // Skip over delimiter
@@ -655,7 +654,7 @@ fn compile_address(
             let number = parse_number(lines, line, true)?.unwrap();
             Ok(Address::Line(number))
         }
-        _ => panic!("invalid context address"),
+        _ => compilation_error(lines, line, "expected context address"),
     }
 }
 
@@ -813,24 +812,6 @@ fn bre_to_ere(pattern: &[u8]) -> Vec<u8> {
 /// Compile the provided regular expression string into a corresponding engine.
 /// An empty pattern results in None, which means that the last RE employed
 /// at runtime will be used.
-/// Replace every occurrence of `from` in `bytes` with `to` (a simple byte-substring replace,
-/// not a regex) — used to widen `[:alpha:]` to a Unicode-aware class under a UTF-8 locale (see
-/// `compile_regex`), where the pattern is a `Vec<u8>`, not a `String`.
-fn replace_bytes(bytes: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i..].starts_with(from) {
-            out.extend_from_slice(to);
-            i += from.len();
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    out
-}
-
 fn compile_regex(
     lines: &ScriptLineProvider,
     line: &ScriptCharProvider,
@@ -849,18 +830,6 @@ fn compile_regex(
         pattern.to_vec()
     } else {
         bre_to_ere(pattern)
-    };
-
-    // `[:alpha:]` (POSIX bracket class) stays ASCII-only no matter what — a hard limitation of
-    // the `regex` crate's own POSIX classes, verified with a standalone probe
-    // (`regex::bytes::RegexBuilder::new("[[:alpha:]]*").unicode(true)` still won't match "é").
-    // GNU's own `[:alpha:]` is locale-aware, so under a UTF-8 locale this widens it to match any
-    // Unicode letter instead, the same way `\w` already does under `unicode(true)`. Under the
-    // byte/C locale it's left alone, since GNU's own `[:alpha:]` there is ASCII-only too.
-    let pattern = if context.character_mode == CharacterMode::Byte {
-        pattern
-    } else {
-        replace_bytes(&pattern, b"[:alpha:]", br"\p{Alphabetic}")
     };
 
     // Add any required modifiers.
@@ -1060,6 +1029,8 @@ fn compile_subst_command(
             context.character_mode,
             context.posix,
         ),
+        lines,
+        line,
         "unterminated `s' command",
     )?;
     let mut subst = Box::new(Substitution::default());
@@ -1129,10 +1100,14 @@ fn compile_trans_command(
 
     let source = remap_unterminated(
         parse_transliteration_for_mode(lines, line, context.character_mode),
+        lines,
+        line,
         "unterminated `y' command",
     )?;
     let target = remap_unterminated(
         parse_transliteration_for_mode(lines, line, context.character_mode),
+        lines,
+        line,
         "unterminated `y' command",
     )?;
     let transliteration = match (source, target) {
@@ -1385,7 +1360,8 @@ fn compile_write_file_command(
 }
 
 // Handles R (GNU): like 'r', but queues one line from `path` per invocation instead of
-// the whole file. A missing or unreadable file behaves as empty, never an error.
+// the whole file. A missing or unreadable file behaves as empty, never an error. Every `R`
+// that names the same file shares one reader, so each reads the next line.
 fn compile_read_line_command(
     lines: &mut ScriptLineProvider,
     line: &mut ScriptCharProvider,
@@ -1396,7 +1372,18 @@ fn compile_read_line_command(
         return compilation_error(lines, line, ERR_SANDBOX);
     }
     let path = read_file_path(lines, line)?;
-    cmd.data = CommandData::NamedReader(Rc::new(RefCell::new(NamedReader::new(path))));
+    let reader = if let Some(reader) = context
+        .read_line_files
+        .iter()
+        .find(|reader| reader.borrow().path == path)
+    {
+        Rc::clone(reader)
+    } else {
+        let reader = Rc::new(RefCell::new(NamedReader::new(path)));
+        context.read_line_files.push(Rc::clone(&reader));
+        reader
+    };
+    cmd.data = CommandData::NamedReader(reader);
     Ok(CommandHandling::Continue)
 }
 
@@ -2080,7 +2067,11 @@ mod tests {
         let err = result.unwrap_err();
         let msg = err.to_string();
 
-        assert_eq!(msg, "input.txt:3:1: error: invalid command 'x'");
+        // A diagnostics snippet may follow, depending on the environment.
+        assert_eq!(
+            msg.split('\n').next(),
+            Some("input.txt:3:1: error: invalid command 'x'")
+        );
     }
 
     // get_verified_cmd_spec
@@ -2211,19 +2202,6 @@ mod tests {
         let (lines, chars) = dummy_providers();
         let result = compile_regex(&lines, &chars, "a[d", &ctx(), false, false);
         assert!(result.is_err()); // Should fail due to open bracketed expression
-    }
-
-    #[test]
-    fn test_alpha_class_matches_unicode_letters_under_utf8() {
-        // `[:alpha:]` is locale-aware in GNU sed; under a UTF-8 locale (`ctx()`'s default) it
-        // should match a non-ASCII letter, not just A-Za-z — verified against the oracle
-        // (`sed 's/[[:alpha:]]/A/g'` on "héllo wörld" -> "AAAAA AAAAA").
-        let (lines, chars) = dummy_providers();
-        let regex = compile_regex(&lines, &chars, "[[:alpha:]]", &ctx(), false, false)
-            .unwrap()
-            .expect("regex should be present");
-        assert!(regex.is_match(&mut IOChunk::new_from_str("é")).unwrap());
-        assert!(regex.is_match(&mut IOChunk::new_from_str("ö")).unwrap());
     }
 
     #[test]
@@ -3397,6 +3375,31 @@ mod tests {
             panic!("expected CommandData::Path, got {:?}", cmd.data);
         };
         assert_eq!(path, std::path::Path::new("/already/absolute.txt"));
+    }
+
+    // compile_read_line_command (R)
+    #[test]
+    fn test_compile_read_line_command_rejected_under_sandbox() {
+        let (mut lines, mut chars) = make_providers("R input.txt");
+        let mut cmd = Command::default();
+        let mut context = ctx();
+        context.sandbox = true;
+
+        let err =
+            compile_read_line_command(&mut lines, &mut chars, &mut cmd, &mut context).unwrap_err();
+        assert!(err.to_string().contains(ERR_SANDBOX));
+    }
+
+    #[test]
+    fn test_compile_read_line_command_sets_named_reader() {
+        let (mut lines, mut chars) = make_providers("R input.txt");
+        let mut cmd = Command::default();
+        let mut context = ctx();
+
+        let handling =
+            compile_read_line_command(&mut lines, &mut chars, &mut cmd, &mut context).unwrap();
+        assert!(matches!(handling, CommandHandling::Continue));
+        assert!(matches!(cmd.data, CommandData::NamedReader(_)));
     }
 
     // compile_write_file_command
