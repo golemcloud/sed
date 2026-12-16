@@ -494,58 +494,55 @@ fn compile_address_range(
             return compilation_error(lines, line, "~step is invalid in POSIX mode");
         }
 
-        // Look for second address.
-        if !line.eol() {
-            // Same as `is_address_char`, plus `+`: `compile_address` accepts a leading `+`
-            // for a *second* address (`/re/,+N`) that `is_address_char` doesn't need to know
-            // about, since a first address can't start with one.
-            if !is_address_char(line.current()) && line.current() != '+' {
-                // GNU's own wording, verified against the oracle (`1,d` -> "unexpected `,'",
-                // pointing at the separator that promised a second address, not whatever
-                // invalid character follows it) — this used to reach `compile_address`'s own
-                // catch-all `_ => panic!("invalid context address")` and crash instead.
-                return compilation_error(lines, line, format!("unexpected `{separator}'"));
-            }
-            let addr2 = compile_address(lines, line, context)?;
-            // Set step_n to the number specified in the (required numeric) address.
-            let step_n = if is_step_match || is_step_end {
-                match addr2 {
-                    Address::Line(n) => n,
-                    _ => {
-                        return compilation_error(
-                            lines,
-                            line,
-                            "~step can only be specified through numeric values",
-                        );
-                    }
-                }
-            } else {
-                0 // dummy, not used
-            };
-
-            // `0~N` for a real step `N` is a legitimate GNU extension (every Nth line, as if
-            // counting from a line 0), but `0~0` names no step at all and is address-0 misuse
-            // just like `0,/re/` under --posix — verified against the oracle: `0~0p` ->
-            // "invalid usage of line address 0" at char 4 (right after `0~0`), status 1, while
-            // `0~2p` runs and matches every even line as usual.
-            if is_line0
-                && (context.posix
-                    || (!matches!(addr2, Address::Re(_)) && !is_step_match)
-                    || (is_step_match && step_n == 0))
-            {
-                return compilation_error(lines, line, ERR_ADDRESS_0_USAGE);
-            }
-
-            // If needed, transform Address::Line into Address::Step*.
-            cmd.addr2 = if is_step_match {
-                Some(Address::StepMatch(step_n))
-            } else if is_step_end {
-                Some(Address::StepEnd(step_n))
-            } else {
-                Some(addr2)
-            };
-            n_addr += 1;
+        // Look for second address; a missing ~step counts as 0.
+        let has_addr2 = !line.eol() && (is_address_char(line.current()) || line.current() == '+');
+        if !(has_addr2 || is_step_match || is_step_end) {
+            // GNU's own wording, verified against the oracle (`1,d` -> "unexpected `,'").
+            return compilation_error(lines, line, format!("unexpected `{separator}'"));
         }
+        let addr2 = if has_addr2 {
+            compile_address(lines, line, context)?
+        } else {
+            Address::Line(0)
+        };
+        // Set step_n to the number specified in the (required numeric) address.
+        let step_n = if is_step_match || is_step_end {
+            match addr2 {
+                Address::Line(n) => n,
+                _ => {
+                    return compilation_error(
+                        lines,
+                        line,
+                        "~step can only be specified through numeric values",
+                    );
+                }
+            }
+        } else {
+            0 // dummy, not used
+        };
+
+        // `0~N` for a real step `N` is a legitimate GNU extension (every Nth line, as if
+        // counting from a line 0), but `0~0` names no step at all and is address-0 misuse
+        // just like `0,/re/` under --posix — verified against the oracle: `0~0p` ->
+        // "invalid usage of line address 0" at char 4 (right after `0~0`), status 1, while
+        // `0~2p` runs and matches every even line as usual.
+        if is_line0
+            && (context.posix
+                || (!matches!(addr2, Address::Re(_)) && !is_step_match)
+                || (is_step_match && step_n == 0))
+        {
+            return compilation_error(lines, line, ERR_ADDRESS_0_USAGE);
+        }
+
+        // If needed, transform Address::Line into Address::Step*.
+        cmd.addr2 = if is_step_match {
+            Some(Address::StepMatch(step_n))
+        } else if is_step_end {
+            Some(Address::StepEnd(step_n))
+        } else {
+            Some(addr2)
+        };
+        n_addr += 1;
     }
 
     // Zero-address read command check
@@ -618,6 +615,8 @@ fn compile_address(
                     context.character_mode,
                     context.posix,
                 ),
+                lines,
+                line,
                 "unterminated address regex",
             )?;
             // Skip over delimiter
@@ -655,7 +654,7 @@ fn compile_address(
             let number = parse_number(lines, line, true)?.unwrap();
             Ok(Address::Line(number))
         }
-        _ => panic!("invalid context address"),
+        _ => compilation_error(lines, line, "expected context address"),
     }
 }
 
@@ -1060,6 +1059,8 @@ fn compile_subst_command(
             context.character_mode,
             context.posix,
         ),
+        lines,
+        line,
         "unterminated `s' command",
     )?;
     let mut subst = Box::new(Substitution::default());
@@ -1129,10 +1130,14 @@ fn compile_trans_command(
 
     let source = remap_unterminated(
         parse_transliteration_for_mode(lines, line, context.character_mode),
+        lines,
+        line,
         "unterminated `y' command",
     )?;
     let target = remap_unterminated(
         parse_transliteration_for_mode(lines, line, context.character_mode),
+        lines,
+        line,
         "unterminated `y' command",
     )?;
     let transliteration = match (source, target) {
@@ -1396,7 +1401,14 @@ fn compile_read_line_command(
         return compilation_error(lines, line, ERR_SANDBOX);
     }
     let path = read_file_path(lines, line)?;
-    cmd.data = CommandData::NamedReader(Rc::new(RefCell::new(NamedReader::new(path))));
+    // Reuse a reader keyed by path so all `R` commands on the same file share
+    // one cursor (see `ProcessingContext::named_readers`).
+    let reader = context
+        .named_readers
+        .entry(path.clone())
+        .or_insert_with(|| Rc::new(RefCell::new(NamedReader::new(path))))
+        .clone();
+    cmd.data = CommandData::NamedReader(reader);
     Ok(CommandHandling::Continue)
 }
 
@@ -2080,7 +2092,11 @@ mod tests {
         let err = result.unwrap_err();
         let msg = err.to_string();
 
-        assert_eq!(msg, "input.txt:3:1: error: invalid command 'x'");
+        // A diagnostics snippet may follow, depending on the environment.
+        assert_eq!(
+            msg.split('\n').next(),
+            Some("input.txt:3:1: error: invalid command 'x'")
+        );
     }
 
     // get_verified_cmd_spec
@@ -3397,6 +3413,31 @@ mod tests {
             panic!("expected CommandData::Path, got {:?}", cmd.data);
         };
         assert_eq!(path, std::path::Path::new("/already/absolute.txt"));
+    }
+
+    // compile_read_line_command (R)
+    #[test]
+    fn test_compile_read_line_command_rejected_under_sandbox() {
+        let (mut lines, mut chars) = make_providers("R input.txt");
+        let mut cmd = Command::default();
+        let mut context = ctx();
+        context.sandbox = true;
+
+        let err =
+            compile_read_line_command(&mut lines, &mut chars, &mut cmd, &mut context).unwrap_err();
+        assert!(err.to_string().contains(ERR_SANDBOX));
+    }
+
+    #[test]
+    fn test_compile_read_line_command_sets_named_reader() {
+        let (mut lines, mut chars) = make_providers("R input.txt");
+        let mut cmd = Command::default();
+        let mut context = ctx();
+
+        let handling =
+            compile_read_line_command(&mut lines, &mut chars, &mut cmd, &mut context).unwrap();
+        assert!(matches!(handling, CommandHandling::Continue));
+        assert!(matches!(cmd.data, CommandData::NamedReader(_)));
     }
 
     // compile_write_file_command

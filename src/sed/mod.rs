@@ -38,51 +38,9 @@ const ABOUT: &str = "Stream editor for filtering and transforming text (part of 
 const USAGE: &str = "sed [OPTION]... [script] [file]...";
 const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (uutils)");
 
-/// Rewrite GNU's attached in-place suffix (`-i.bak`, `-ni.bak`) as
-/// `--in-place=SUFFIX`: in a short-option cluster, `i` takes the rest of the
-/// cluster as its suffix, and never the following argument.
-pub fn normalize_in_place(args: impl uucore::Args) -> Vec<OsString> {
-    let mut normalized = Vec::new();
-    let mut options = true;
-    for arg in args {
-        let cluster = arg
-            .to_str()
-            .filter(|text| options && text.len() > 1 && text.starts_with('-'))
-            .filter(|text| !text.starts_with("--"))
-            .map(|text| text[1..].chars().collect::<Vec<_>>());
-        if arg == "--" {
-            options = false;
-        }
-        let Some(cluster) = cluster else {
-            normalized.push(arg);
-            continue;
-        };
-        // Letters after a value-taking option belong to its value.
-        let in_place = cluster
-            .iter()
-            .take_while(|c| !matches!(c, 'e' | 'f' | 'l'))
-            .position(|c| *c == 'i');
-        let Some(index) = in_place else {
-            normalized.push(arg);
-            continue;
-        };
-        let before: String = cluster[..index].iter().collect();
-        let suffix: String = cluster[index + 1..].iter().collect();
-        if !before.is_empty() {
-            normalized.push(format!("-{before}").into());
-        }
-        normalized.push(if suffix.is_empty() {
-            "--in-place".into()
-        } else {
-            format!("--in-place={suffix}").into()
-        });
-    }
-    normalized
-}
-
 #[uucore::main]
 pub fn uumain(args: impl uucore::Args) -> UResult<()> {
-    let matches = uu_app().try_get_matches_from(normalize_in_place(args))?;
+    let matches = parse_args(args)?;
 
     // Don't use arg_required_else_help when declaring command
     // as it exits with code 2 and we use it to check
@@ -100,6 +58,122 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
     let executable = compile(scripts, &mut context)?;
     process_all_files(executable, files, &mut context)?;
     Ok(())
+}
+
+pub(crate) fn parse_args(
+    args: impl IntoIterator<Item = OsString>,
+) -> clap::error::Result<ArgMatches> {
+    let mut cmd = uu_app();
+    cmd.build();
+    let args = gnu_in_place_args(&cmd, args);
+    cmd.try_get_matches_from(args)
+}
+
+/// Rewrite GNU's `-iSUFFIX`, which clap cannot parse, as `--in-place=SUFFIX`,
+/// splitting it from flags clustered before it: `-ni.bak` becomes
+/// `-n --in-place=.bak`. The values of other options are left as they are.
+fn gnu_in_place_args(cmd: &Command, args: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
+    let mut args = args.into_iter();
+    // The program name.
+    let mut out: Vec<OsString> = args.next().into_iter().collect();
+    while let Some(arg) = args.next() {
+        // Pass non-UTF-8 arguments to clap unchanged.
+        let arg = match arg.into_string() {
+            Ok(arg) => arg,
+            Err(arg) => {
+                out.push(arg);
+                continue;
+            }
+        };
+        if arg == "--" {
+            out.push(arg.into());
+            break;
+        }
+        match option_kind(cmd, &arg) {
+            OptionKind::InPlace(pos) => {
+                if pos > 1 {
+                    out.push(arg[..pos].into());
+                }
+                out.push(format!("--in-place={}", &arg[pos + 1..]).into());
+            }
+            OptionKind::ValueFollows => {
+                out.push(arg.into());
+                // Keep the value as is, even if it looks like `-iSUFFIX`.
+                out.extend(args.next());
+            }
+            OptionKind::Other => out.push(arg.into()),
+        }
+    }
+    out.extend(args);
+    out
+}
+
+enum OptionKind {
+    /// A cluster like `-ni.bak`, with the position of its `i`.
+    InPlace(usize),
+    /// An option whose value is the next argument, like `-f FILE`.
+    ValueFollows,
+    Other,
+}
+
+fn option_kind(cmd: &Command, arg: &str) -> OptionKind {
+    if let Some(name) = arg.strip_prefix("--") {
+        return match long_option(cmd, name) {
+            Some(opt) if opt.get_action().takes_values() && !opt.is_require_equals_set() => {
+                OptionKind::ValueFollows
+            }
+            _ => OptionKind::Other,
+        };
+    }
+    let Some(cluster) = arg.strip_prefix('-') else {
+        return OptionKind::Other;
+    };
+    for (pos, c) in cluster.char_indices() {
+        // Leave unknown options for clap to report.
+        let Some(opt) = cmd.get_arguments().find(|a| {
+            a.get_short() == Some(c) || a.get_all_short_aliases().is_some_and(|s| s.contains(&c))
+        }) else {
+            return OptionKind::Other;
+        };
+        let attached = pos + c.len_utf8() < cluster.len();
+        if opt.get_id() == "in-place" {
+            return if attached {
+                OptionKind::InPlace(pos + 1)
+            } else {
+                OptionKind::Other
+            };
+        }
+        if opt.get_action().takes_values() {
+            // The rest of the cluster, or else the next argument, is the value.
+            return if attached {
+                OptionKind::Other
+            } else {
+                OptionKind::ValueFollows
+            };
+        }
+    }
+    OptionKind::Other
+}
+
+/// Find a long option by its name or, as `infer_long_args` allows, a unique
+/// prefix of it. `None` if `name` includes a value.
+fn long_option<'a>(cmd: &'a Command, name: &str) -> Option<&'a Arg> {
+    if name.contains('=') {
+        return None;
+    }
+    let names = |a: &'a Arg| {
+        a.get_long()
+            .into_iter()
+            .chain(a.get_all_aliases().into_iter().flatten())
+    };
+    if let Some(opt) = cmd.get_arguments().find(|a| names(a).any(|n| n == name)) {
+        return Some(opt);
+    }
+    let mut found = cmd
+        .get_arguments()
+        .filter(|a| names(a).any(|n| n.starts_with(name)));
+    let opt = found.next()?;
+    found.next().is_none().then_some(opt)
 }
 
 #[allow(clippy::cognitive_complexity)]
@@ -148,6 +222,8 @@ pub fn uu_app() -> Command {
                 .value_name("SCRIPT")
                 .help("Add script to executed commands.")
                 .value_parser(clap::value_parser!(OsString))
+                // As in GNU sed, a value may begin with `-`.
+                .allow_hyphen_values(true)
                 .action(clap::ArgAction::Append),
             // Access with .get_many::<PathBuf>("file")
             Arg::new("script-file")
@@ -155,16 +231,19 @@ pub fn uu_app() -> Command {
                 .long("script-file")
                 .help("Specify script file.")
                 .value_parser(clap::value_parser!(PathBuf))
+                .allow_hyphen_values(true)
                 .action(clap::ArgAction::Append),
             Arg::new("follow-symlinks")
                 .long("follow-symlinks")
                 .help("Follow symlinks when processing in place.")
                 .action(clap::ArgAction::SetTrue),
             // Access with .get_one::<String>("in-place")
+            // The SUFFIX must be attached, as in GNU sed.
             Arg::new("in-place")
                 .short('i')
                 .long("in-place")
                 .help("Edit files in place, making a backup if SUFFIX is supplied.")
+                .value_name("SUFFIX")
                 .num_args(0..=1)
                 // GNU form: the suffix must be attached (`-i.bak`, `--in-place=.bak`),
                 // so `-i SCRIPT` does not take the script as a suffix.
@@ -172,6 +251,7 @@ pub fn uu_app() -> Command {
                 .default_missing_value(""),
             // Access with .get_one::<u32>("line-length")
             arg!(-l --length <NUM> "Specify the 'l' command line-wrap length.")
+                .allow_hyphen_values(true)
                 .value_parser(clap::value_parser!(u32)),
             arg!(-n --quiet "Suppress automatic printing of pattern space.").aliases(["silent"]),
             arg!(--posix "Disable non-POSIX extensions."),
@@ -367,6 +447,7 @@ fn build_context(matches: &ArgMatches) -> UResult<ProcessingContext> {
         },
         parsed_block_nesting: 0,
         label_to_command_map: HashMap::new(),
+        named_readers: HashMap::new(),
         range_commands: Vec::new(),
         substitution_made: false,
         append_elements: Vec::new(),
@@ -477,7 +558,7 @@ mod tests {
             .into_iter()
             .chain(args.iter().copied())
             .map(OsString::from);
-        uu_app().get_matches_from(normalize_in_place(args))
+        parse_args(args).unwrap()
     }
 
     #[test]
@@ -578,6 +659,78 @@ mod tests {
         assert_eq!(ctx.in_place_suffix, None);
         assert_eq!(scripts, vec![ScriptValue::StringVal(b"s/a/b/".to_vec())]);
         assert_eq!(files, vec![PathBuf::from("file.txt")]);
+    }
+
+    // In-place argument rewriting
+    fn in_place_args(args: &[&str]) -> Vec<String> {
+        let mut cmd = uu_app();
+        cmd.build();
+        gnu_in_place_args(&cmd, ["sed"].iter().chain(args).map(OsString::from))
+            .into_iter()
+            .skip(1)
+            .map(|arg| arg.into_string().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn test_in_place_args_rewrite_attached_suffix() {
+        let cases: &[(&[&str], &[&str])] = &[
+            (&["-i.bak"], &["--in-place=.bak"]),
+            // Everything after the `i` is the suffix, as in GNU sed.
+            (&["-iE"], &["--in-place=E"]),
+            (&["-i=.bak"], &["--in-place==.bak"]),
+            // Flags clustered before `-i` are kept.
+            (&["-ni.bak"], &["-n", "--in-place=.bak"]),
+            (&["-Esi.bak"], &["-Es", "--in-place=.bak"]),
+            (&["-ri.bak"], &["-r", "--in-place=.bak"]),
+            (
+                &["-i.bak", "--", "-i.keep"],
+                &["--in-place=.bak", "--", "-i.keep"],
+            ),
+            // Only the next argument is another option's value.
+            (&["-e", "p", "-i.bak"], &["-e", "p", "--in-place=.bak"]),
+            (
+                &["--expression=p", "-i.bak"],
+                &["--expression=p", "--in-place=.bak"],
+            ),
+            (&["--quiet", "-i.bak"], &["--quiet", "--in-place=.bak"]),
+            (
+                &["--in-place", "-i.bak"],
+                &["--in-place", "--in-place=.bak"],
+            ),
+            // A `--` that is an option's value does not end the options.
+            (&["-e", "--", "-i.bak"], &["-e", "--", "--in-place=.bak"]),
+        ];
+        for (args, expected) in cases {
+            assert_eq!(in_place_args(args), *expected, "args: {args:?}");
+        }
+    }
+
+    #[test]
+    fn test_in_place_args_leave_other_arguments_alone() {
+        let cases: &[&[&str]] = &[
+            &["-i", "s/a/b/", "file"],
+            &["-Ei", "s/a/b/", "file"],
+            &["-En", "s/a/b/", "file"],
+            &["--in-place=.bak", "s/a/b/", "file"],
+            &["--in=.bak", "s/a/b/", "file"],
+            // Values attached to other options.
+            &["-fi.sed", "file"],
+            &["-nfi.sed", "file"],
+            &["-ei", "file"],
+            // Values that follow other options.
+            &["-f", "-ifoo.sed", "file"],
+            &["-nf", "-ifoo.sed", "file"],
+            &["-l", "-i5"],
+            &["--expression", "-i.bak"],
+            &["--expr", "-i.bak"],
+            // Unknown options are left for clap to report.
+            &["-xi.bak"],
+            &["--", "-i.bak"],
+        ];
+        for args in cases {
+            assert_eq!(in_place_args(args), *args, "args: {args:?}");
+        }
     }
 
     #[test]
